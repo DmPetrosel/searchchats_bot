@@ -13,6 +13,7 @@ from telethon.tl.types import Channel, Chat, ChatPhotoEmpty, User
 from search_chats import (
     ChatInfo,
     SearchStats,
+    _search_with_retry,
     build_parser,
     extract_chat_info,
     load_config,
@@ -33,7 +34,9 @@ def test_load_config_reads_dotenv(tmp_path, monkeypatch):
     assert session_name == "my_session"
 
 
-def test_load_config_missing_values_raises(tmp_path):
+def test_load_config_missing_values_raises(tmp_path, monkeypatch):
+    monkeypatch.delenv("API_ID", raising=False)
+    monkeypatch.delenv("API_HASH", raising=False)
     env_file = tmp_path / ".env"
     env_file.write_text("API_ID=\nAPI_HASH=\n")
     try:
@@ -42,6 +45,17 @@ def test_load_config_missing_values_raises(tmp_path):
         assert "API_ID" in str(e)
         return
     raise AssertionError("Expected ValueError")
+
+
+def test_load_config_prefers_env_vars_over_dotenv(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("API_ID=12345\nAPI_HASH=abcdef\nSESSION_NAME=my_session\n")
+    monkeypatch.setenv("API_ID", "99999")
+    monkeypatch.setenv("API_HASH", "envhash")
+    api_id, api_hash, session_name = load_config(env_file)
+    assert api_id == 99999
+    assert api_hash == "envhash"
+    assert session_name == "my_session"
 
 
 def test_read_queries_strips_empty_lines():
@@ -125,6 +139,18 @@ def test_write_csv_creates_expected_file():
         ]
     finally:
         os.unlink(path)
+
+
+def test_write_csv_creates_parent_directories(tmp_path):
+    output = tmp_path / "some" / "nested" / "output.csv"
+    write_csv(output, [ChatInfo("Chat A", "https://t.me/a", 10, "Desc A")])
+    assert output.exists()
+    with open(output, "r", encoding="utf-8", newline="") as f:
+        rows = list(csv.reader(f))
+    assert rows == [
+        ["title", "link", "participants", "description"],
+        ["Chat A", "https://t.me/a", "10", "Desc A"],
+    ]
 
 
 def make_channel(title, username, participants_count=None):
@@ -244,6 +270,41 @@ async def test_search_chats_network_error_on_search_retries(monkeypatch):
     results, _stats = await search_chats(client, ["query"], delay=0, limit=10)
     assert len(results) == 1
     assert len(client.calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_search_with_retry_flood_wait_on_retry_returns_empty(monkeypatch):
+    flood = FloodWaitError(request=None, capture=0)
+    client = FakeClient([flood, flood])
+
+    sleeps = []
+
+    async def fake_sleep(s):
+        sleeps.append(s)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    results = await _search_with_retry(client, "query", 10)
+    assert results == []
+    assert len(client.calls) == 2
+    assert len(sleeps) == 2
+
+
+@pytest.mark.asyncio
+async def test_search_with_retry_network_error_on_retry_returns_empty(monkeypatch):
+    client = FakeClient([ConnectionError("boom"), ConnectionError("boom again")])
+
+    sleeps = []
+
+    async def fake_sleep(s):
+        sleeps.append(s)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    results = await _search_with_retry(client, "query", 10)
+    assert results == []
+    assert len(client.calls) == 2
+    assert sleeps == [1]
 
 
 @pytest.mark.asyncio

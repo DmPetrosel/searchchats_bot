@@ -49,6 +49,7 @@ def extract_chat_info(channel: Channel, full_chat=None) -> ChatInfo | None:
 
 def write_csv(path: str | Path, chats: list[ChatInfo]) -> None:
     """Write a list of ChatInfo records to a CSV file."""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["title", "link", "participants", "description"])
@@ -60,7 +61,7 @@ def load_config(env_path: Path | None = None) -> tuple[int, str, str]:
     """Load Telegram API credentials from a .env file or environment."""
     path = env_path or Path(".env")
     if path.exists():
-        load_dotenv(path, override=True)
+        load_dotenv(path)
     api_id = os.getenv("API_ID")
     api_hash = os.getenv("API_HASH")
     session_name = os.getenv("SESSION_NAME", "telegram_search_session")
@@ -117,17 +118,33 @@ class SearchStats:
 
 async def _search_with_retry(client, query: str, limit: int) -> list[Channel]:
     """Run contacts.SearchRequest with one retry for network failures."""
+
+    async def _request() -> object:
+        return await client(SearchRequest(q=query, limit=limit))
+
+    async def _retry() -> object | None:
+        try:
+            return await _request()
+        except FloodWaitError as e:
+            logging.warning("FloodWait on retry for search '%s': sleeping %s seconds", query, e.seconds)
+            await asyncio.sleep(e.seconds)
+        except (ConnectionError, OSError, asyncio.TimeoutError) as e:
+            logging.warning("Network error on retry for search '%s': %s", query, e)
+        return None
+
+    found: object | None = None
     try:
-        found = await client(SearchRequest(q=query, limit=limit))
+        found = await _request()
     except FloodWaitError as e:
         logging.warning("FloodWait on search '%s': sleeping %s seconds", query, e.seconds)
         await asyncio.sleep(e.seconds)
-        found = await client(SearchRequest(q=query, limit=limit))
+        found = await _retry()
     except (ConnectionError, OSError, asyncio.TimeoutError) as e:
         logging.warning("Network error on search '%s': %s; retrying once", query, e)
         await asyncio.sleep(1)
-        found = await client(SearchRequest(q=query, limit=limit))
-    return found.chats
+        found = await _retry()
+
+    return found.chats if found is not None else []
 
 
 async def search_chats(
