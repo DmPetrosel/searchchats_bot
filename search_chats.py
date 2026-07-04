@@ -14,6 +14,10 @@ from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.contacts import SearchRequest
 from telethon.tl.types import Channel
 
+# Small delay between consecutive full-channel metadata requests to avoid
+# hitting Telegram rate limits when processing many results per query.
+FULL_CHANNEL_DELAY = 0.5
+
 
 @dataclass(frozen=True)
 class ChatInfo:
@@ -170,41 +174,49 @@ async def search_chats(
             stats.phrases_processed += 1
 
         for chat in chats:
-            if not isinstance(chat, Channel):
-                stats.skipped += 1
-                continue
-            if not getattr(chat, "username", None):
-                stats.skipped += 1
-                continue
-
-            full_chat = None
             try:
-                full = await client(GetFullChannelRequest(channel=chat))
-                full_chat = full.full_chat
-            except FloodWaitError as e:
-                logging.warning("FloodWait on full channel '%s': sleeping %s seconds", chat.title, e.seconds)
-                await asyncio.sleep(e.seconds)
+                if not isinstance(chat, Channel):
+                    stats.skipped += 1
+                    continue
+                if not getattr(chat, "username", None):
+                    stats.skipped += 1
+                    continue
+
+                full_chat = None
                 try:
                     full = await client(GetFullChannelRequest(channel=chat))
                     full_chat = full.full_chat
+                except FloodWaitError as e:
+                    logging.warning("FloodWait on full channel '%s': sleeping %s seconds", chat.title, e.seconds)
+                    await asyncio.sleep(e.seconds)
+                    try:
+                        full = await client(GetFullChannelRequest(channel=chat))
+                        full_chat = full.full_chat
+                    except RPCError as e:
+                        logging.warning("RPC error fetching full channel '%s' after flood wait: %s", chat.title, e)
+                    except (ConnectionError, OSError, asyncio.TimeoutError) as e:
+                        logging.warning("Network error fetching full channel '%s' after flood wait: %s", chat.title, e)
                 except RPCError as e:
-                    logging.warning("RPC error fetching full channel '%s' after flood wait: %s", chat.title, e)
+                    logging.warning("RPC error fetching full channel '%s': %s", chat.title, e)
                 except (ConnectionError, OSError, asyncio.TimeoutError) as e:
-                    logging.warning("Network error fetching full channel '%s' after flood wait: %s", chat.title, e)
-            except RPCError as e:
-                logging.warning("RPC error fetching full channel '%s': %s", chat.title, e)
-            except (ConnectionError, OSError, asyncio.TimeoutError) as e:
-                logging.warning("Network error fetching full channel '%s': %s", chat.title, e)
+                    logging.warning("Network error fetching full channel '%s': %s", chat.title, e)
 
-            info = extract_chat_info(chat, full_chat)
-            if info is None:
-                stats.skipped += 1
+                info = extract_chat_info(chat, full_chat)
+                if info is None:
+                    stats.skipped += 1
+                    continue
+                if info.link in seen:
+                    continue
+                seen.add(info.link)
+                results.append(info)
+                stats.chats_found += 1
+
+                if FULL_CHANNEL_DELAY > 0:
+                    await asyncio.sleep(FULL_CHANNEL_DELAY)
+            except Exception:
+                logging.exception("Failed to process search result for query '%s'", query)
+                stats.errors += 1
                 continue
-            if info.link in seen:
-                continue
-            seen.add(info.link)
-            results.append(info)
-            stats.chats_found += 1
 
         if delay > 0:
             await asyncio.sleep(delay)
@@ -221,8 +233,8 @@ async def main() -> int:
 
     try:
         queries = read_queries(args.queries)
-    except FileNotFoundError:
-        logging.error("Queries file not found: %s", args.queries)
+    except OSError as e:
+        logging.error("Cannot read queries file %s: %s", args.queries, e)
         return 1
 
     if not queries:

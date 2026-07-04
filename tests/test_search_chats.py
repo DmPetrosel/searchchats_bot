@@ -348,7 +348,22 @@ async def test_search_chats_network_error_on_full_channel_falls_back(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_search_chats_records_error_on_search_failure():
+async def test_search_chats_continues_after_unexpected_chat_error():
+    channel_a = make_channel("Chat A", "chata")
+    channel_b = make_channel("Chat B", "chatb")
+    channel_c = make_channel("Chat C", "chatc")
+    found = FakeFound([channel_a, channel_b, channel_c])
+    full_a = FakeFullChannel(FakeChannel("ignored", "ignored", 1, "A"))
+    full_c = FakeFullChannel(FakeChannel("ignored", "ignored", 3, "C"))
+    client = FakeClient([found, full_a, RuntimeError("boom"), full_c])
+    results, stats = await search_chats(client, ["query"], delay=0, limit=10)
+    assert len(results) == 2
+    assert {r.link for r in results} == {"https://t.me/chata", "https://t.me/chatc"}
+    assert stats.errors == 1
+
+
+@pytest.mark.asyncio
+async def test_main_records_error_on_search_failure():
     client = FakeClient([RuntimeError("unexpected")])
     results, stats = await search_chats(client, ["query"], delay=0, limit=10)
     assert results == []
@@ -374,7 +389,7 @@ async def test_main_handles_missing_queries_file(tmp_path, monkeypatch, caplog):
     with caplog.at_level("ERROR"):
         exit_code = await main()
     assert exit_code == 1
-    assert "Queries file not found" in caplog.text
+    assert "Cannot read queries file" in caplog.text
 
 
 @pytest.mark.asyncio
