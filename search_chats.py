@@ -115,7 +115,7 @@ class SearchStats:
         )
 
 
-async def _search_with_retry(client, query: str, limit: int, stats: SearchStats) -> list[Channel]:
+async def _search_with_retry(client, query: str, limit: int) -> list[Channel]:
     """Run contacts.SearchRequest with one retry for network failures."""
     try:
         found = await client(SearchRequest(q=query, limit=limit))
@@ -144,7 +144,7 @@ async def search_chats(
     for query in queries:
         logging.info("Searching for: %s", query)
         try:
-            chats = await _search_with_retry(client, query, limit, stats)
+            chats = await _search_with_retry(client, query, limit)
         except Exception:
             logging.exception("Search failed for query: %s", query)
             stats.errors += 1
