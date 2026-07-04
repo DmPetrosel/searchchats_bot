@@ -5,11 +5,14 @@ import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Sequence
+
 from dotenv import load_dotenv
 from telethon import TelegramClient
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, RPCError, SessionPasswordNeededError
 from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.contacts import SearchRequest
+from telethon.tl.types import Channel
 
 
 @dataclass(frozen=True)
@@ -20,7 +23,11 @@ class ChatInfo:
     description: str
 
 
-def extract_chat_info(channel, full_chat=None):
+def extract_chat_info(channel: Channel, full_chat=None) -> ChatInfo | None:
+    """Build a ChatInfo from a channel and optional full chat metadata.
+
+    Returns None for private chats that have no public username.
+    """
     username = getattr(channel, "username", None)
     if not username:
         return None
@@ -40,7 +47,8 @@ def extract_chat_info(channel, full_chat=None):
     )
 
 
-def write_csv(path, chats):
+def write_csv(path: str | Path, chats: list[ChatInfo]) -> None:
+    """Write a list of ChatInfo records to a CSV file."""
     with open(path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["title", "link", "participants", "description"])
@@ -48,7 +56,8 @@ def write_csv(path, chats):
             writer.writerow([chat.title, chat.link, chat.participants, chat.description])
 
 
-def load_config(env_path=None):
+def load_config(env_path: Path | None = None) -> tuple[int, str, str]:
+    """Load Telegram API credentials from a .env file or environment."""
     path = env_path or Path(".env")
     if path.exists():
         load_dotenv(path, override=True)
@@ -60,66 +69,164 @@ def load_config(env_path=None):
     return int(api_id), api_hash, session_name
 
 
-def parse_args():
+def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser."""
     parser = argparse.ArgumentParser(description="Search Telegram for public house chats")
     parser.add_argument("--queries", default="queries.txt", help="Path to queries file")
     parser.add_argument("--output", default="output.csv", help="Output CSV path")
     parser.add_argument("--delay", type=float, default=2.0, help="Delay between requests in seconds")
-    parser.add_argument("--limit", type=int, default=50, help="Max results per query")
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="Max results to request per query (Telegram per-request cap, typically ~50)",
+    )
     parser.add_argument("--session", default=None, help="Telethon session name override")
-    return parser.parse_args()
+    return parser
 
 
-def read_queries(path):
+def parse_args(args: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments; accepts an optional args list for testing."""
+    return build_parser().parse_args(args)
+
+
+def read_queries(path: str | Path) -> list[str]:
+    """Read non-empty, stripped lines from a queries file."""
     with open(path, "r", encoding="utf-8") as f:
         return [line.strip() for line in f if line.strip()]
 
 
-async def search_chats(client, queries, delay, limit):
+class SearchStats:
+    """Simple counter container for search progress reporting."""
+
+    def __init__(self) -> None:
+        self.phrases_processed = 0
+        self.chats_found = 0
+        self.skipped = 0
+        self.errors = 0
+
+    def log_summary(self) -> None:
+        logging.info(
+            "Search complete: phrases=%d, chats=%d, skipped=%d, errors=%d",
+            self.phrases_processed,
+            self.chats_found,
+            self.skipped,
+            self.errors,
+        )
+
+
+async def _search_with_retry(client, query: str, limit: int, stats: SearchStats) -> list[Channel]:
+    """Run contacts.SearchRequest with one retry for network failures."""
+    try:
+        found = await client(SearchRequest(q=query, limit=limit))
+    except FloodWaitError as e:
+        logging.warning("FloodWait on search '%s': sleeping %s seconds", query, e.seconds)
+        await asyncio.sleep(e.seconds)
+        found = await client(SearchRequest(q=query, limit=limit))
+    except (ConnectionError, OSError, asyncio.TimeoutError) as e:
+        logging.warning("Network error on search '%s': %s; retrying once", query, e)
+        await asyncio.sleep(1)
+        found = await client(SearchRequest(q=query, limit=limit))
+    return found.chats
+
+
+async def search_chats(
+    client, queries: list[str], delay: float, limit: int
+) -> tuple[list[ChatInfo], SearchStats]:
+    """Search Telegram for public channels/supergroups matching the given queries.
+
+    Returns deduplicated ChatInfo records and a SearchStats summary.
+    """
     seen = set()
-    results = []
+    results: list[ChatInfo] = []
+    stats = SearchStats()
+
     for query in queries:
         logging.info("Searching for: %s", query)
         try:
-            found = await client(SearchRequest(q=query, limit=limit))
-        except FloodWaitError as e:
-            logging.warning("FloodWait: sleeping %s seconds", e.seconds)
-            await asyncio.sleep(e.seconds)
-            found = await client(SearchRequest(q=query, limit=limit))
-        for chat in found.chats:
-            if not hasattr(chat, "username") or not chat.username:
+            chats = await _search_with_retry(client, query, limit, stats)
+        except Exception:
+            logging.exception("Search failed for query: %s", query)
+            stats.errors += 1
+            continue
+        finally:
+            stats.phrases_processed += 1
+
+        for chat in chats:
+            if not isinstance(chat, Channel):
+                stats.skipped += 1
                 continue
+            if not getattr(chat, "username", None):
+                stats.skipped += 1
+                continue
+
+            full_chat = None
             try:
                 full = await client(GetFullChannelRequest(channel=chat))
-                info = extract_chat_info(chat, full.full_chat)
-            except Exception:
-                info = extract_chat_info(chat)
+                full_chat = full.full_chat
+            except FloodWaitError as e:
+                logging.warning("FloodWait on full channel '%s': sleeping %s seconds", chat.title, e.seconds)
+                await asyncio.sleep(e.seconds)
+                try:
+                    full = await client(GetFullChannelRequest(channel=chat))
+                    full_chat = full.full_chat
+                except RPCError as e:
+                    logging.warning("RPC error fetching full channel '%s' after flood wait: %s", chat.title, e)
+                except (ConnectionError, OSError, asyncio.TimeoutError) as e:
+                    logging.warning("Network error fetching full channel '%s' after flood wait: %s", chat.title, e)
+            except RPCError as e:
+                logging.warning("RPC error fetching full channel '%s': %s", chat.title, e)
+            except (ConnectionError, OSError, asyncio.TimeoutError) as e:
+                logging.warning("Network error fetching full channel '%s': %s", chat.title, e)
+
+            info = extract_chat_info(chat, full_chat)
             if info is None:
+                stats.skipped += 1
                 continue
             if info.link in seen:
                 continue
             seen.add(info.link)
             results.append(info)
+            stats.chats_found += 1
+
         if delay > 0:
             await asyncio.sleep(delay)
-    return results
+
+    stats.log_summary()
+    return results, stats
 
 
-async def main():
+async def main() -> int:
+    """CLI entrypoint. Returns an exit code."""
     args = parse_args()
     api_id, api_hash, session_name = load_config()
     session = args.session or session_name
-    queries = read_queries(args.queries)
+
+    try:
+        queries = read_queries(args.queries)
+    except FileNotFoundError:
+        logging.error("Queries file not found: %s", args.queries)
+        return 1
+
     if not queries:
         logging.error("No queries found in %s", args.queries)
-        return
+        return 1
 
-    async with TelegramClient(session, api_id, api_hash) as client:
-        chats = await search_chats(client, queries, args.delay, args.limit)
+    try:
+        async with TelegramClient(session, api_id, api_hash) as client:
+            chats, _stats = await search_chats(client, queries, args.delay, args.limit)
+    except SessionPasswordNeededError:
+        logging.error(
+            "Two-factor authentication is enabled for this account. "
+            "Please run an interactive Telethon session first to enter your 2FA password."
+        )
+        return 1
+
     write_csv(args.output, chats)
     logging.info("Wrote %d chats to %s", len(chats), args.output)
+    return 0
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    asyncio.run(main())
+    raise SystemExit(asyncio.run(main()))

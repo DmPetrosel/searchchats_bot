@@ -1,11 +1,27 @@
+import asyncio
 import csv
 import os
 import tempfile
+from argparse import Namespace
+from datetime import datetime
 from pathlib import Path
 
 import pytest
+from telethon.errors import FloodWaitError, RPCError
+from telethon.tl.types import Channel, Chat, ChatPhotoEmpty, User
 
-from search_chats import ChatInfo, extract_chat_info, load_config, read_queries, search_chats, write_csv
+from search_chats import (
+    ChatInfo,
+    SearchStats,
+    build_parser,
+    extract_chat_info,
+    load_config,
+    main,
+    parse_args,
+    read_queries,
+    search_chats,
+    write_csv,
+)
 
 
 def test_load_config_reads_dotenv(tmp_path, monkeypatch):
@@ -37,6 +53,26 @@ def test_read_queries_strips_empty_lines():
         assert queries == ["query one", "query two"]
     finally:
         os.unlink(path)
+
+
+def test_parse_args_uses_sysargv_by_default(monkeypatch):
+    monkeypatch.setattr("sys.argv", ["search_chats.py", "--limit", "10", "--delay", "0"])
+    args = parse_args()
+    assert args.limit == 10
+    assert args.delay == 0.0
+
+
+def test_parse_args_accepts_explicit_args():
+    args = parse_args(["--queries", "foo.txt", "--output", "out.csv", "--limit", "5"])
+    assert args.queries == "foo.txt"
+    assert args.output == "out.csv"
+    assert args.limit == 5
+
+
+def test_build_parser_returns_argparse_parser():
+    parser = build_parser()
+    args = parser.parse_args(["--limit", "7"])
+    assert args.limit == 7
 
 
 class FakeChannel:
@@ -91,6 +127,17 @@ def test_write_csv_creates_expected_file():
         os.unlink(path)
 
 
+def make_channel(title, username, participants_count=None):
+    return Channel(
+        id=1,
+        title=title,
+        photo=ChatPhotoEmpty(),
+        date=datetime.now(),
+        username=username,
+        participants_count=participants_count,
+    )
+
+
 class FakeClient:
     def __init__(self, results):
         self._results = results
@@ -98,7 +145,10 @@ class FakeClient:
 
     async def __call__(self, request):
         self.calls.append(request)
-        return self._results.pop(0)
+        result = self._results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
     async def disconnect(self):
         pass
@@ -117,12 +167,173 @@ class FakeFullChannel:
 
 @pytest.mark.asyncio
 async def test_search_chats_deduplicates_by_link():
-    channel = FakeChannel("Chat A", "chata", 10, "Desc")
+    channel = make_channel("Chat A", "chata", 10)
     found = FakeFound([channel, channel])  # same chat twice
     full_channel = FakeFullChannel(FakeChannel("ignored", "ignored", 99, "Full desc"))
-    client = FakeClient([found, full_channel])
-    results = await search_chats(client, ["query"], delay=0, limit=10)
+    client = FakeClient([found, full_channel, full_channel])
+    results, stats = await search_chats(client, ["query"], delay=0, limit=10)
     assert len(results) == 1
     assert results[0].link == "https://t.me/chata"
     assert results[0].participants == 99
     assert results[0].description == "Full desc"
+    assert stats.chats_found == 1
+
+
+@pytest.mark.asyncio
+async def test_search_chats_skips_non_channel_entities():
+    user = User(
+        id=1,
+        is_self=False,
+        first_name="User",
+        username="user",
+    )
+    plain_chat = Chat(
+        id=1,
+        title="Plain Chat",
+        photo=ChatPhotoEmpty(),
+        participants_count=5,
+        date=datetime.now(),
+        version=1,
+    )
+    channel = make_channel("Public Channel", "pubchan")
+    found = FakeFound([user, plain_chat, channel])
+    full_channel = FakeFullChannel(FakeChannel("ignored", "ignored", 55, "About"))
+    client = FakeClient([found, full_channel])
+    results, stats = await search_chats(client, ["query"], delay=0, limit=10)
+    assert len(results) == 1
+    assert results[0].link == "https://t.me/pubchan"
+    assert stats.skipped == 2
+
+
+@pytest.mark.asyncio
+async def test_search_chats_flood_wait_on_search_retries(monkeypatch):
+    channel = make_channel("Chat A", "chata")
+    found = FakeFound([channel])
+    full_channel = FakeFullChannel(FakeChannel("ignored", "ignored", 10, "Desc"))
+
+    flood = FloodWaitError(request=None, capture=0)
+    client = FakeClient([flood, found, full_channel])
+
+    sleeps = []
+
+    async def fake_sleep(s):
+        sleeps.append(s)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    results, _stats = await search_chats(client, ["query"], delay=0, limit=10)
+    assert len(results) == 1
+    assert len(client.calls) == 3  # flood search, retry search, full channel
+
+
+@pytest.mark.asyncio
+async def test_search_chats_network_error_on_search_retries(monkeypatch):
+    channel = make_channel("Chat A", "chata")
+    found = FakeFound([channel])
+    full_channel = FakeFullChannel(FakeChannel("ignored", "ignored", 10, "Desc"))
+
+    client = FakeClient([ConnectionError("boom"), found, full_channel])
+
+    sleeps = []
+
+    async def fake_sleep(s):
+        sleeps.append(s)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    results, _stats = await search_chats(client, ["query"], delay=0, limit=10)
+    assert len(results) == 1
+    assert len(client.calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_search_chats_flood_wait_on_full_channel_retries_and_falls_back(monkeypatch):
+    channel = make_channel("Chat A", "chata", participants_count=5)
+    found = FakeFound([channel])
+    flood = FloodWaitError(request=None, capture=0)
+
+    client = FakeClient([found, flood, RPCError(request=None, message="CHANNEL_INVALID")])
+
+    sleeps = []
+
+    async def fake_sleep(s):
+        sleeps.append(s)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    results, _stats = await search_chats(client, ["query"], delay=0, limit=10)
+    assert len(results) == 1
+    assert results[0].participants == 5
+    assert results[0].description == ""
+
+
+@pytest.mark.asyncio
+async def test_search_chats_network_error_on_full_channel_falls_back(monkeypatch):
+    channel = make_channel("Chat A", "chata", participants_count=7)
+    found = FakeFound([channel])
+
+    client = FakeClient([found, ConnectionError("boom")])
+
+    sleeps = []
+
+    async def fake_sleep(s):
+        sleeps.append(s)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    results, _stats = await search_chats(client, ["query"], delay=0, limit=10)
+    assert len(results) == 1
+    assert results[0].participants == 7
+
+
+@pytest.mark.asyncio
+async def test_search_chats_records_error_on_search_failure():
+    client = FakeClient([RuntimeError("unexpected")])
+    results, stats = await search_chats(client, ["query"], delay=0, limit=10)
+    assert results == []
+    assert stats.errors == 1
+    assert stats.phrases_processed == 1
+
+
+@pytest.mark.asyncio
+async def test_main_handles_missing_queries_file(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(
+        "search_chats.parse_args",
+        lambda _=None: Namespace(
+            queries=str(tmp_path / "missing.txt"),
+            output="out.csv",
+            delay=0,
+            limit=10,
+            session=None,
+        ),
+    )
+    monkeypatch.setattr("search_chats.load_config", lambda _=None: (1, "hash", "session"))
+    monkeypatch.setattr("search_chats.TelegramClient", lambda *a, **k: None)
+
+    with caplog.at_level("ERROR"):
+        exit_code = await main()
+    assert exit_code == 1
+    assert "Queries file not found" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_main_handles_empty_queries_file(tmp_path, monkeypatch, caplog):
+    queries_file = tmp_path / "empty.txt"
+    queries_file.write_text("\n\n")
+    monkeypatch.setattr(
+        "search_chats.parse_args",
+        lambda _=None: Namespace(
+            queries=str(queries_file),
+            output="out.csv",
+            delay=0,
+            limit=10,
+            session=None,
+        ),
+    )
+    monkeypatch.setattr("search_chats.load_config", lambda _=None: (1, "hash", "session"))
+    monkeypatch.setattr("search_chats.TelegramClient", lambda *a, **k: None)
+
+    with caplog.at_level("ERROR"):
+        exit_code = await main()
+    assert exit_code == 1
+    assert "No queries found" in caplog.text
