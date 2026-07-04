@@ -1,8 +1,46 @@
 import argparse
+import csv
 import logging
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from dotenv import load_dotenv
+
+
+@dataclass(frozen=True)
+class ChatInfo:
+    title: str
+    link: str
+    participants: int
+    description: str
+
+
+def extract_chat_info(channel, full_chat=None):
+    username = getattr(channel, "username", None)
+    if not username:
+        return None
+    participants = 0
+    description = ""
+    if full_chat is not None:
+        participants = getattr(full_chat, "participants_count", 0) or 0
+        description = getattr(full_chat, "about", "") or ""
+    else:
+        participants = getattr(channel, "participants_count", 0) or 0
+        description = getattr(channel, "about", "") or ""
+    return ChatInfo(
+        title=getattr(channel, "title", "") or "",
+        link=f"https://t.me/{username}",
+        participants=participants,
+        description=description,
+    )
+
+
+def write_csv(path, chats):
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["title", "link", "participants", "description"])
+        for chat in chats:
+            writer.writerow([chat.title, chat.link, chat.participants, chat.description])
 
 
 def load_config(env_path=None):

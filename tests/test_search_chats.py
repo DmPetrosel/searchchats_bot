@@ -1,8 +1,9 @@
+import csv
 import os
 import tempfile
 from pathlib import Path
 
-from search_chats import load_config, read_queries
+from search_chats import ChatInfo, extract_chat_info, load_config, read_queries, write_csv
 
 
 def test_load_config_reads_dotenv(tmp_path, monkeypatch):
@@ -32,5 +33,57 @@ def test_read_queries_strips_empty_lines():
     try:
         queries = read_queries(path)
         assert queries == ["query one", "query two"]
+    finally:
+        os.unlink(path)
+
+
+class FakeChannel:
+    def __init__(self, title, username, participants_count=None, about=None):
+        self.title = title
+        self.username = username
+        self.participants_count = participants_count
+        self.about = about
+
+
+def test_extract_chat_info_returns_link_and_metadata():
+    channel = FakeChannel("My Chat", "mychat", 150, "Description here")
+    info = extract_chat_info(channel)
+    assert info == ChatInfo(
+        title="My Chat",
+        link="https://t.me/mychat",
+        participants=150,
+        description="Description here",
+    )
+
+
+def test_extract_chat_info_skips_private_chats():
+    channel = FakeChannel("Private Chat", None)
+    assert extract_chat_info(channel) is None
+
+
+def test_extract_chat_info_uses_full_chat():
+    channel = FakeChannel("Full Chat", "fullchat")
+    full_chat = FakeChannel("ignored", "ignored", 42, "Full about")
+    info = extract_chat_info(channel, full_chat)
+    assert info.participants == 42
+    assert info.description == "Full about"
+
+
+def test_write_csv_creates_expected_file():
+    chats = [
+        ChatInfo("Chat A", "https://t.me/a", 10, "Desc A"),
+        ChatInfo("Chat B", "https://t.me/b", 20, "Desc B"),
+    ]
+    with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".csv") as f:
+        path = f.name
+    try:
+        write_csv(path, chats)
+        with open(path, "r", encoding="utf-8", newline="") as f:
+            rows = list(csv.reader(f))
+        assert rows == [
+            ["title", "link", "participants", "description"],
+            ["Chat A", "https://t.me/a", "10", "Desc A"],
+            ["Chat B", "https://t.me/b", "20", "Desc B"],
+        ]
     finally:
         os.unlink(path)
