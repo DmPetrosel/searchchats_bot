@@ -170,7 +170,7 @@ def test_write_csv_creates_parent_directories(tmp_path):
     ]
 
 
-def make_channel(title, username, participants_count=None):
+def make_channel(title, username, participants_count=None, megagroup=True, broadcast=False):
     return Channel(
         id=1,
         title=title,
@@ -178,6 +178,8 @@ def make_channel(title, username, participants_count=None):
         date=datetime.now(),
         username=username,
         participants_count=participants_count,
+        megagroup=megagroup,
+        broadcast=broadcast,
     )
 
 
@@ -244,7 +246,7 @@ async def test_search_chats_deduplicates_by_link(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_search_chats_skips_non_channel_entities(tmp_path):
+async def test_search_chats_skips_non_group_entities(tmp_path):
     user = User(
         id=1,
         is_self=False,
@@ -259,15 +261,16 @@ async def test_search_chats_skips_non_channel_entities(tmp_path):
         date=datetime.now(),
         version=1,
     )
-    channel = make_channel("Public Channel", "pubchan")
-    found = FakeFound([user, plain_chat, channel])
-    full_channel = FakeFullChannel(FakeChannel("ignored", "ignored", 55, "About"))
-    client = FakeClient([found, full_channel])
+    broadcast_channel = make_channel("Broadcast Channel", "broadcast", megagroup=False, broadcast=True)
+    group = make_channel("Public Group", "pubchan")
+    found = FakeFound([user, plain_chat, broadcast_channel, group])
+    full_group = FakeFullChannel(FakeChannel("ignored", "ignored", 55, "About"))
+    client = FakeClient([found, full_group])
     output = tmp_path / "out.csv"
     rows, stats = await _run_search(client, ["query"], client._results, output)
     assert len(rows) == 2
     assert rows[1][1] == "https://t.me/pubchan"
-    assert stats.skipped == 2
+    assert stats.skipped == 3
 
 
 @pytest.mark.asyncio

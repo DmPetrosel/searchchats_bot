@@ -265,7 +265,7 @@ async def search_chats(
 
         for chat in chats:
             try:
-                if not isinstance(chat, Channel):
+                if not isinstance(chat, Channel) or not chat.megagroup:
                     stats.skipped += 1
                     continue
                 if not getattr(chat, "username", None):
@@ -348,7 +348,7 @@ async def main() -> int:
     progress = ProgressTracker(args.progress_file, args.output, args.resume)
     stats = SearchStats()
 
-    def _save_progress(_signum=None, _frame=None) -> None:
+    def _save_progress(*_args) -> None:
         logging.info("Saving progress before exit...")
         progress.save(force=True)
 
