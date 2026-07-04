@@ -1,8 +1,10 @@
 import argparse
 import asyncio
 import csv
+import json
 import logging
 import os
+import signal
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -33,12 +35,9 @@ def extract_chat_info(channel: Channel, full_chat=None) -> ChatInfo | None:
         return None
     participants = 0
     description = ""
-    if full_chat is not None:
-        participants = getattr(full_chat, "participants_count", 0) or 0
-        description = getattr(full_chat, "about", "") or ""
-    else:
-        participants = getattr(channel, "participants_count", 0) or 0
-        description = getattr(channel, "about", "") or ""
+    source = full_chat if full_chat is not None else channel
+    participants = getattr(source, "participants_count", 0) or 0
+    description = getattr(source, "about", "") or ""
     return ChatInfo(
         title=getattr(channel, "title", "") or "",
         link=f"https://t.me/{username}",
@@ -47,9 +46,27 @@ def extract_chat_info(channel: Channel, full_chat=None) -> ChatInfo | None:
     )
 
 
+def ensure_csv_headers(path: str | Path) -> None:
+    """Create CSV file with headers if it does not exist or is empty."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists() or path.stat().st_size == 0:
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["title", "link", "participants", "description"])
+
+
+def append_csv_row(path: str | Path, chat: ChatInfo) -> None:
+    """Append a single ChatInfo row to an existing CSV file."""
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow([chat.title, chat.link, chat.participants, chat.description])
+
+
 def write_csv(path: str | Path, chats: list[ChatInfo]) -> None:
-    """Write a list of ChatInfo records to a CSV file."""
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    """Write a list of ChatInfo records to a CSV file (one-shot)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["title", "link", "participants", "description"])
@@ -66,7 +83,7 @@ def load_config(env_path: Path | None = None) -> tuple[int, str, str]:
     api_hash = os.getenv("API_HASH")
     session_name = os.getenv("SESSION_NAME", "telegram_search_session")
     if not api_id or not api_hash:
-        raise ValueError("API_ID and API_HASH must be set in .env")
+        raise ValueError("API_ID and API_HASH must be set in .env or environment variables")
     return int(api_id), api_hash, session_name
 
 
@@ -89,6 +106,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Delay between full-channel metadata requests in seconds",
     )
     parser.add_argument("--session", default=None, help="Telethon session name override")
+    parser.add_argument("--progress-file", default="progress.json", help="Path to progress state file")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from a previous run using the progress file",
+    )
     return parser
 
 
@@ -120,6 +143,60 @@ class SearchStats:
             self.skipped,
             self.errors,
         )
+
+
+class ProgressTracker:
+    """Tracks processed query indices and seen chat links so a run can resume."""
+
+    def __init__(self, path: str | Path, output_path: str | Path, resume: bool) -> None:
+        self.path = Path(path)
+        self.output_path = Path(output_path)
+        self.done_indices: set[int] = set()
+        self.seen_links: set[str] = set()
+        self.dirty = False
+        if resume and self.path.exists():
+            self._load()
+
+    def _load(self) -> None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            self.done_indices = set(data.get("done_indices", []))
+            self.seen_links = set(data.get("seen_links", []))
+            logging.info(
+                "Loaded progress: %d queries done, %d unique links seen",
+                len(self.done_indices),
+                len(self.seen_links),
+            )
+        except (json.JSONDecodeError, OSError) as e:
+            logging.warning("Could not load progress file %s: %s", self.path, e)
+
+    def save(self, force: bool = False) -> None:
+        if not self.dirty and not force:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        data = {
+            "done_indices": sorted(self.done_indices),
+            "seen_links": sorted(self.seen_links),
+        }
+        self.path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        self.dirty = False
+
+    def mark_query_done(self, index: int) -> None:
+        self.done_indices.add(index)
+        self.dirty = True
+
+    def is_query_done(self, index: int) -> bool:
+        return index in self.done_indices
+
+    def is_link_seen(self, link: str) -> bool:
+        return link in self.seen_links
+
+    def add_link(self, link: str) -> None:
+        self.seen_links.add(link)
+        self.dirty = True
+
+    def close(self) -> None:
+        self.save(force=True)
 
 
 async def _search_with_retry(client, query: str, limit: int) -> list[Channel]:
@@ -154,26 +231,37 @@ async def _search_with_retry(client, query: str, limit: int) -> list[Channel]:
 
 
 async def search_chats(
-    client, queries: list[str], delay: float, limit: int, metadata_delay: float
-) -> tuple[list[ChatInfo], SearchStats]:
+    client,
+    queries: list[str],
+    delay: float,
+    limit: int,
+    metadata_delay: float,
+    output_path: str | Path,
+    progress: ProgressTracker,
+    stats: SearchStats,
+) -> None:
     """Search Telegram for public channels/supergroups matching the given queries.
 
-    Returns deduplicated ChatInfo records and a SearchStats summary.
+    Writes results incrementally to `output_path` and saves progress after each query.
     """
-    seen = set()
-    results: list[ChatInfo] = []
-    stats = SearchStats()
+    total = len(queries)
+    ensure_csv_headers(output_path)
 
-    for query in queries:
-        logging.info("Searching for: %s", query)
+    for index, query in enumerate(queries):
+        if progress.is_query_done(index):
+            stats.phrases_processed += 1
+            continue
+
+        logging.info("[%d/%d] Searching for: %s", index + 1, total, query)
         try:
             chats = await _search_with_retry(client, query, limit)
         except Exception:
             logging.exception("Search failed for query: %s", query)
             stats.errors += 1
-            continue
-        finally:
             stats.phrases_processed += 1
+            progress.mark_query_done(index)
+            progress.save()
+            continue
 
         for chat in chats:
             try:
@@ -210,10 +298,10 @@ async def search_chats(
                 if info is None:
                     stats.skipped += 1
                     continue
-                if info.link in seen:
+                if progress.is_link_seen(info.link):
                     continue
-                seen.add(info.link)
-                results.append(info)
+                progress.add_link(info.link)
+                append_csv_row(output_path, info)
                 stats.chats_found += 1
 
                 if metadata_delay > 0:
@@ -223,11 +311,22 @@ async def search_chats(
                 stats.errors += 1
                 continue
 
+        stats.phrases_processed += 1
+        progress.mark_query_done(index)
+        progress.save()
+
+        if (index + 1) % 10 == 0:
+            logging.info(
+                "Progress: %d/%d queries, %d chats found, %d skipped, %d errors",
+                index + 1,
+                total,
+                stats.chats_found,
+                stats.skipped,
+                stats.errors,
+            )
+
         if delay > 0:
             await asyncio.sleep(delay)
-
-    stats.log_summary()
-    return results, stats
 
 
 async def main() -> int:
@@ -246,10 +345,27 @@ async def main() -> int:
         logging.error("No queries found in %s", args.queries)
         return 1
 
+    progress = ProgressTracker(args.progress_file, args.output, args.resume)
+    stats = SearchStats()
+
+    def _save_progress(_signum=None, _frame=None) -> None:
+        logging.info("Saving progress before exit...")
+        progress.save(force=True)
+
+    signal.signal(signal.SIGINT, _save_progress)
+    signal.signal(signal.SIGTERM, _save_progress)
+
     try:
         async with TelegramClient(session, api_id, api_hash) as client:
-            chats, _stats = await search_chats(
-                client, queries, args.delay, args.limit, args.metadata_delay
+            await search_chats(
+                client,
+                queries,
+                args.delay,
+                args.limit,
+                args.metadata_delay,
+                args.output,
+                progress,
+                stats,
             )
     except SessionPasswordNeededError:
         logging.error(
@@ -257,12 +373,15 @@ async def main() -> int:
             "Please run an interactive Telethon session first to enter your 2FA password."
         )
         return 1
+    finally:
+        progress.close()
 
-    write_csv(args.output, chats)
-    logging.info("Wrote %d chats to %s", len(chats), args.output)
+    stats.log_summary()
+    logging.info("Results saved to %s", args.output)
     return 0
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("telethon").setLevel(logging.WARNING)
     raise SystemExit(asyncio.run(main()))

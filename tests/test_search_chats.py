@@ -12,6 +12,7 @@ from telethon.tl.types import Channel, Chat, ChatPhotoEmpty, User
 
 from search_chats import (
     ChatInfo,
+    ProgressTracker,
     SearchStats,
     _search_with_retry,
     build_parser,
@@ -74,13 +75,29 @@ def test_parse_args_uses_sysargv_by_default(monkeypatch):
     args = parse_args()
     assert args.limit == 10
     assert args.delay == 0.0
+    assert args.progress_file == "progress.json"
+    assert args.resume is False
 
 
 def test_parse_args_accepts_explicit_args():
-    args = parse_args(["--queries", "foo.txt", "--output", "out.csv", "--limit", "5"])
+    args = parse_args(
+        [
+            "--queries",
+            "foo.txt",
+            "--output",
+            "out.csv",
+            "--limit",
+            "5",
+            "--resume",
+            "--progress-file",
+            "state.json",
+        ]
+    )
     assert args.queries == "foo.txt"
     assert args.output == "out.csv"
     assert args.limit == 5
+    assert args.resume is True
+    assert args.progress_file == "state.json"
 
 
 def test_build_parser_returns_argparse_parser():
@@ -191,22 +208,43 @@ class FakeFullChannel:
         self.full_chat = full_chat
 
 
+async def _run_search(client, queries, results, output, delay=0, metadata_delay=0):
+    progress = ProgressTracker(output.with_suffix(".json"), output, resume=False)
+    stats = SearchStats()
+    await search_chats(
+        client,
+        queries,
+        delay=delay,
+        limit=10,
+        metadata_delay=metadata_delay,
+        output_path=output,
+        progress=progress,
+        stats=stats,
+    )
+    rows = []
+    if output.exists():
+        with open(output, "r", encoding="utf-8", newline="") as f:
+            rows = list(csv.reader(f))
+    return rows, stats
+
+
 @pytest.mark.asyncio
-async def test_search_chats_deduplicates_by_link():
+async def test_search_chats_deduplicates_by_link(tmp_path):
     channel = make_channel("Chat A", "chata", 10)
     found = FakeFound([channel, channel])  # same chat twice
     full_channel = FakeFullChannel(FakeChannel("ignored", "ignored", 99, "Full desc"))
     client = FakeClient([found, full_channel, full_channel])
-    results, stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
-    assert len(results) == 1
-    assert results[0].link == "https://t.me/chata"
-    assert results[0].participants == 99
-    assert results[0].description == "Full desc"
+    output = tmp_path / "out.csv"
+    rows, stats = await _run_search(client, ["query"], client._results, output)
+    assert len(rows) == 2  # header + 1 data row
+    assert rows[1][1] == "https://t.me/chata"
+    assert rows[1][2] == "99"
+    assert rows[1][3] == "Full desc"
     assert stats.chats_found == 1
 
 
 @pytest.mark.asyncio
-async def test_search_chats_skips_non_channel_entities():
+async def test_search_chats_skips_non_channel_entities(tmp_path):
     user = User(
         id=1,
         is_self=False,
@@ -225,14 +263,15 @@ async def test_search_chats_skips_non_channel_entities():
     found = FakeFound([user, plain_chat, channel])
     full_channel = FakeFullChannel(FakeChannel("ignored", "ignored", 55, "About"))
     client = FakeClient([found, full_channel])
-    results, stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
-    assert len(results) == 1
-    assert results[0].link == "https://t.me/pubchan"
+    output = tmp_path / "out.csv"
+    rows, stats = await _run_search(client, ["query"], client._results, output)
+    assert len(rows) == 2
+    assert rows[1][1] == "https://t.me/pubchan"
     assert stats.skipped == 2
 
 
 @pytest.mark.asyncio
-async def test_search_chats_flood_wait_on_search_retries(monkeypatch):
+async def test_search_chats_flood_wait_on_search_retries(tmp_path, monkeypatch):
     channel = make_channel("Chat A", "chata")
     found = FakeFound([channel])
     full_channel = FakeFullChannel(FakeChannel("ignored", "ignored", 10, "Desc"))
@@ -247,13 +286,14 @@ async def test_search_chats_flood_wait_on_search_retries(monkeypatch):
 
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
 
-    results, _stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
-    assert len(results) == 1
-    assert len(client.calls) == 3  # flood search, retry search, full channel
+    output = tmp_path / "out.csv"
+    rows, _stats = await _run_search(client, ["query"], client._results, output)
+    assert len(rows) == 2
+    assert len(client.calls) == 3
 
 
 @pytest.mark.asyncio
-async def test_search_chats_network_error_on_search_retries(monkeypatch):
+async def test_search_chats_network_error_on_search_retries(tmp_path, monkeypatch):
     channel = make_channel("Chat A", "chata")
     found = FakeFound([channel])
     full_channel = FakeFullChannel(FakeChannel("ignored", "ignored", 10, "Desc"))
@@ -267,8 +307,9 @@ async def test_search_chats_network_error_on_search_retries(monkeypatch):
 
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
 
-    results, _stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
-    assert len(results) == 1
+    output = tmp_path / "out.csv"
+    rows, _stats = await _run_search(client, ["query"], client._results, output)
+    assert len(rows) == 2
     assert len(client.calls) == 3
 
 
@@ -308,7 +349,7 @@ async def test_search_with_retry_network_error_on_retry_returns_empty(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_search_chats_flood_wait_on_full_channel_retries_and_falls_back(monkeypatch):
+async def test_search_chats_flood_wait_on_full_channel_retries_and_falls_back(tmp_path, monkeypatch):
     channel = make_channel("Chat A", "chata", participants_count=5)
     found = FakeFound([channel])
     flood = FloodWaitError(request=None, capture=0)
@@ -322,14 +363,15 @@ async def test_search_chats_flood_wait_on_full_channel_retries_and_falls_back(mo
 
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
 
-    results, _stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
-    assert len(results) == 1
-    assert results[0].participants == 5
-    assert results[0].description == ""
+    output = tmp_path / "out.csv"
+    rows, _stats = await _run_search(client, ["query"], client._results, output)
+    assert len(rows) == 2
+    assert rows[1][2] == "5"
+    assert rows[1][3] == ""
 
 
 @pytest.mark.asyncio
-async def test_search_chats_second_flood_wait_on_full_channel_sleeps(monkeypatch):
+async def test_search_chats_second_flood_wait_on_full_channel_sleeps(tmp_path, monkeypatch):
     channel = make_channel("Chat A", "chata", participants_count=5)
     found = FakeFound([channel])
     flood1 = FloodWaitError(request=None, capture=0)
@@ -344,14 +386,15 @@ async def test_search_chats_second_flood_wait_on_full_channel_sleeps(monkeypatch
 
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
 
-    results, _stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
-    assert len(results) == 1
-    assert results[0].participants == 5
+    output = tmp_path / "out.csv"
+    rows, _stats = await _run_search(client, ["query"], client._results, output)
+    assert len(rows) == 2
+    assert rows[1][2] == "5"
     assert len(sleeps) == 2
 
 
 @pytest.mark.asyncio
-async def test_search_chats_network_error_on_full_channel_falls_back(monkeypatch):
+async def test_search_chats_network_error_on_full_channel_falls_back(tmp_path, monkeypatch):
     channel = make_channel("Chat A", "chata", participants_count=7)
     found = FakeFound([channel])
 
@@ -364,13 +407,14 @@ async def test_search_chats_network_error_on_full_channel_falls_back(monkeypatch
 
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
 
-    results, _stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
-    assert len(results) == 1
-    assert results[0].participants == 7
+    output = tmp_path / "out.csv"
+    rows, _stats = await _run_search(client, ["query"], client._results, output)
+    assert len(rows) == 2
+    assert rows[1][2] == "7"
 
 
 @pytest.mark.asyncio
-async def test_search_chats_continues_after_unexpected_chat_error():
+async def test_search_chats_continues_after_unexpected_chat_error(tmp_path):
     channel_a = make_channel("Chat A", "chata")
     channel_b = make_channel("Chat B", "chatb")
     channel_c = make_channel("Chat C", "chatc")
@@ -378,19 +422,49 @@ async def test_search_chats_continues_after_unexpected_chat_error():
     full_a = FakeFullChannel(FakeChannel("ignored", "ignored", 1, "A"))
     full_c = FakeFullChannel(FakeChannel("ignored", "ignored", 3, "C"))
     client = FakeClient([found, full_a, RuntimeError("boom"), full_c])
-    results, stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
-    assert len(results) == 2
-    assert {r.link for r in results} == {"https://t.me/chata", "https://t.me/chatc"}
+    output = tmp_path / "out.csv"
+    rows, stats = await _run_search(client, ["query"], client._results, output)
+    assert len(rows) == 3  # header + 2 chats
+    links = {rows[1][1], rows[2][1]}
+    assert links == {"https://t.me/chata", "https://t.me/chatc"}
     assert stats.errors == 1
 
 
 @pytest.mark.asyncio
-async def test_main_records_error_on_search_failure():
+async def test_search_chats_records_error_on_search_failure(tmp_path):
     client = FakeClient([RuntimeError("unexpected")])
-    results, stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
-    assert results == []
+    output = tmp_path / "out.csv"
+    rows, stats = await _run_search(client, ["query"], client._results, output)
+    assert len(rows) == 1  # only header
     assert stats.errors == 1
     assert stats.phrases_processed == 1
+
+
+@pytest.mark.asyncio
+async def test_search_chats_resumes_and_skips_done_queries(tmp_path):
+    channel = make_channel("Chat A", "chata", 7)
+    found = FakeFound([channel])
+    full = FakeFullChannel(FakeChannel("ignored", "ignored", 7, "Desc"))
+    client = FakeClient([found, full])
+    output = tmp_path / "out.csv"
+    progress_file = tmp_path / "progress.json"
+    progress_file.write_text('{"done_indices": [0], "seen_links": []}', encoding="utf-8")
+
+    progress = ProgressTracker(progress_file, output, resume=True)
+    stats = SearchStats()
+    await search_chats(
+        client,
+        ["done", "new"],
+        delay=0,
+        limit=10,
+        metadata_delay=0,
+        output_path=output,
+        progress=progress,
+        stats=stats,
+    )
+    assert stats.phrases_processed == 2
+    assert progress.is_query_done(0)
+    assert progress.is_query_done(1)
 
 
 @pytest.mark.asyncio
@@ -402,7 +476,10 @@ async def test_main_handles_missing_queries_file(tmp_path, monkeypatch, caplog):
             output="out.csv",
             delay=0,
             limit=10,
+            metadata_delay=0,
             session=None,
+            progress_file="progress.json",
+            resume=False,
         ),
     )
     monkeypatch.setattr("search_chats.load_config", lambda _=None: (1, "hash", "session"))
@@ -425,7 +502,10 @@ async def test_main_handles_empty_queries_file(tmp_path, monkeypatch, caplog):
             output="out.csv",
             delay=0,
             limit=10,
+            metadata_delay=0,
             session=None,
+            progress_file="progress.json",
+            resume=False,
         ),
     )
     monkeypatch.setattr("search_chats.load_config", lambda _=None: (1, "hash", "session"))
