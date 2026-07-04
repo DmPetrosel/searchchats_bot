@@ -14,10 +14,6 @@ from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.contacts import SearchRequest
 from telethon.tl.types import Channel
 
-# Small delay between consecutive full-channel metadata requests to avoid
-# hitting Telegram rate limits when processing many results per query.
-FULL_CHANNEL_DELAY = 0.5
-
 
 @dataclass(frozen=True)
 class ChatInfo:
@@ -86,6 +82,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=50,
         help="Max results to request per query (Telegram per-request cap, typically ~50)",
     )
+    parser.add_argument(
+        "--metadata-delay",
+        type=float,
+        default=0.5,
+        help="Delay between full-channel metadata requests in seconds",
+    )
     parser.add_argument("--session", default=None, help="Telethon session name override")
     return parser
 
@@ -152,7 +154,7 @@ async def _search_with_retry(client, query: str, limit: int) -> list[Channel]:
 
 
 async def search_chats(
-    client, queries: list[str], delay: float, limit: int
+    client, queries: list[str], delay: float, limit: int, metadata_delay: float
 ) -> tuple[list[ChatInfo], SearchStats]:
     """Search Telegram for public channels/supergroups matching the given queries.
 
@@ -192,6 +194,9 @@ async def search_chats(
                     try:
                         full = await client(GetFullChannelRequest(channel=chat))
                         full_chat = full.full_chat
+                    except FloodWaitError as e2:
+                        logging.warning("Second FloodWait on full channel '%s': sleeping %s seconds", chat.title, e2.seconds)
+                        await asyncio.sleep(e2.seconds)
                     except RPCError as e:
                         logging.warning("RPC error fetching full channel '%s' after flood wait: %s", chat.title, e)
                     except (ConnectionError, OSError, asyncio.TimeoutError) as e:
@@ -211,8 +216,8 @@ async def search_chats(
                 results.append(info)
                 stats.chats_found += 1
 
-                if FULL_CHANNEL_DELAY > 0:
-                    await asyncio.sleep(FULL_CHANNEL_DELAY)
+                if metadata_delay > 0:
+                    await asyncio.sleep(metadata_delay)
             except Exception:
                 logging.exception("Failed to process search result for query '%s'", query)
                 stats.errors += 1
@@ -243,7 +248,9 @@ async def main() -> int:
 
     try:
         async with TelegramClient(session, api_id, api_hash) as client:
-            chats, _stats = await search_chats(client, queries, args.delay, args.limit)
+            chats, _stats = await search_chats(
+                client, queries, args.delay, args.limit, args.metadata_delay
+            )
     except SessionPasswordNeededError:
         logging.error(
             "Two-factor authentication is enabled for this account. "

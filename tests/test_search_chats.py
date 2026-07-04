@@ -197,7 +197,7 @@ async def test_search_chats_deduplicates_by_link():
     found = FakeFound([channel, channel])  # same chat twice
     full_channel = FakeFullChannel(FakeChannel("ignored", "ignored", 99, "Full desc"))
     client = FakeClient([found, full_channel, full_channel])
-    results, stats = await search_chats(client, ["query"], delay=0, limit=10)
+    results, stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
     assert len(results) == 1
     assert results[0].link == "https://t.me/chata"
     assert results[0].participants == 99
@@ -225,7 +225,7 @@ async def test_search_chats_skips_non_channel_entities():
     found = FakeFound([user, plain_chat, channel])
     full_channel = FakeFullChannel(FakeChannel("ignored", "ignored", 55, "About"))
     client = FakeClient([found, full_channel])
-    results, stats = await search_chats(client, ["query"], delay=0, limit=10)
+    results, stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
     assert len(results) == 1
     assert results[0].link == "https://t.me/pubchan"
     assert stats.skipped == 2
@@ -247,7 +247,7 @@ async def test_search_chats_flood_wait_on_search_retries(monkeypatch):
 
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
 
-    results, _stats = await search_chats(client, ["query"], delay=0, limit=10)
+    results, _stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
     assert len(results) == 1
     assert len(client.calls) == 3  # flood search, retry search, full channel
 
@@ -267,7 +267,7 @@ async def test_search_chats_network_error_on_search_retries(monkeypatch):
 
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
 
-    results, _stats = await search_chats(client, ["query"], delay=0, limit=10)
+    results, _stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
     assert len(results) == 1
     assert len(client.calls) == 3
 
@@ -322,10 +322,32 @@ async def test_search_chats_flood_wait_on_full_channel_retries_and_falls_back(mo
 
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
 
-    results, _stats = await search_chats(client, ["query"], delay=0, limit=10)
+    results, _stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
     assert len(results) == 1
     assert results[0].participants == 5
     assert results[0].description == ""
+
+
+@pytest.mark.asyncio
+async def test_search_chats_second_flood_wait_on_full_channel_sleeps(monkeypatch):
+    channel = make_channel("Chat A", "chata", participants_count=5)
+    found = FakeFound([channel])
+    flood1 = FloodWaitError(request=None, capture=0)
+    flood2 = FloodWaitError(request=None, capture=0)
+
+    client = FakeClient([found, flood1, flood2])
+
+    sleeps = []
+
+    async def fake_sleep(s):
+        sleeps.append(s)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    results, _stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
+    assert len(results) == 1
+    assert results[0].participants == 5
+    assert len(sleeps) == 2
 
 
 @pytest.mark.asyncio
@@ -342,7 +364,7 @@ async def test_search_chats_network_error_on_full_channel_falls_back(monkeypatch
 
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
 
-    results, _stats = await search_chats(client, ["query"], delay=0, limit=10)
+    results, _stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
     assert len(results) == 1
     assert results[0].participants == 7
 
@@ -356,7 +378,7 @@ async def test_search_chats_continues_after_unexpected_chat_error():
     full_a = FakeFullChannel(FakeChannel("ignored", "ignored", 1, "A"))
     full_c = FakeFullChannel(FakeChannel("ignored", "ignored", 3, "C"))
     client = FakeClient([found, full_a, RuntimeError("boom"), full_c])
-    results, stats = await search_chats(client, ["query"], delay=0, limit=10)
+    results, stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
     assert len(results) == 2
     assert {r.link for r in results} == {"https://t.me/chata", "https://t.me/chatc"}
     assert stats.errors == 1
@@ -365,7 +387,7 @@ async def test_search_chats_continues_after_unexpected_chat_error():
 @pytest.mark.asyncio
 async def test_main_records_error_on_search_failure():
     client = FakeClient([RuntimeError("unexpected")])
-    results, stats = await search_chats(client, ["query"], delay=0, limit=10)
+    results, stats = await search_chats(client, ["query"], delay=0, limit=10, metadata_delay=0)
     assert results == []
     assert stats.errors == 1
     assert stats.phrases_processed == 1
