@@ -1,10 +1,15 @@
 import argparse
+import asyncio
 import csv
 import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
 from dotenv import load_dotenv
+from telethon import TelegramClient
+from telethon.errors import FloodWaitError
+from telethon.tl.functions.channels import GetFullChannelRequest
+from telethon.tl.functions.contacts import SearchRequest
 
 
 @dataclass(frozen=True)
@@ -70,9 +75,51 @@ def read_queries(path):
         return [line.strip() for line in f if line.strip()]
 
 
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+async def search_chats(client, queries, delay, limit):
+    seen = set()
+    results = []
+    for query in queries:
+        logging.info("Searching for: %s", query)
+        try:
+            found = await client(SearchRequest(q=query, limit=limit))
+        except FloodWaitError as e:
+            logging.warning("FloodWait: sleeping %s seconds", e.seconds)
+            await asyncio.sleep(e.seconds)
+            found = await client(SearchRequest(q=query, limit=limit))
+        for chat in found.chats:
+            if not hasattr(chat, "username") or not chat.username:
+                continue
+            try:
+                full = await client(GetFullChannelRequest(channel=chat))
+                info = extract_chat_info(chat, full.full_chat)
+            except Exception:
+                info = extract_chat_info(chat)
+            if info is None:
+                continue
+            if info.link in seen:
+                continue
+            seen.add(info.link)
+            results.append(info)
+        if delay > 0:
+            await asyncio.sleep(delay)
+    return results
+
+
+async def main():
     args = parse_args()
     api_id, api_hash, session_name = load_config()
-    print(f"Loaded config: api_id={api_id}, session={args.session or session_name}")
-    print(f"Queries: {read_queries(args.queries)}")
+    session = args.session or session_name
+    queries = read_queries(args.queries)
+    if not queries:
+        logging.error("No queries found in %s", args.queries)
+        return
+
+    async with TelegramClient(session, api_id, api_hash) as client:
+        chats = await search_chats(client, queries, args.delay, args.limit)
+    write_csv(args.output, chats)
+    logging.info("Wrote %d chats to %s", len(chats), args.output)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    asyncio.run(main())

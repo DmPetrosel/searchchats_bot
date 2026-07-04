@@ -3,7 +3,9 @@ import os
 import tempfile
 from pathlib import Path
 
-from search_chats import ChatInfo, extract_chat_info, load_config, read_queries, write_csv
+import pytest
+
+from search_chats import ChatInfo, extract_chat_info, load_config, read_queries, search_chats, write_csv
 
 
 def test_load_config_reads_dotenv(tmp_path, monkeypatch):
@@ -87,3 +89,40 @@ def test_write_csv_creates_expected_file():
         ]
     finally:
         os.unlink(path)
+
+
+class FakeClient:
+    def __init__(self, results):
+        self._results = results
+        self.calls = []
+
+    async def __call__(self, request):
+        self.calls.append(request)
+        return self._results.pop(0)
+
+    async def disconnect(self):
+        pass
+
+
+class FakeFound:
+    def __init__(self, chats, users=None):
+        self.chats = chats
+        self.users = users or []
+
+
+class FakeFullChannel:
+    def __init__(self, full_chat):
+        self.full_chat = full_chat
+
+
+@pytest.mark.asyncio
+async def test_search_chats_deduplicates_by_link():
+    channel = FakeChannel("Chat A", "chata", 10, "Desc")
+    found = FakeFound([channel, channel])  # same chat twice
+    full_channel = FakeFullChannel(FakeChannel("ignored", "ignored", 99, "Full desc"))
+    client = FakeClient([found, full_channel])
+    results = await search_chats(client, ["query"], delay=0, limit=10)
+    assert len(results) == 1
+    assert results[0].link == "https://t.me/chata"
+    assert results[0].participants == 99
+    assert results[0].description == "Full desc"
