@@ -541,6 +541,17 @@ def test_progress_tracker_loads_search_timestamps(tmp_path):
     assert progress.rate_limiter.get_timestamps() == ["2026-07-05T10:00:00+00:00"]
 
 
+@pytest.mark.asyncio
+async def test_search_with_retry_records_successful_request(tmp_path):
+    found = FakeFound([])
+    client = FakeClient([found])
+    output = tmp_path / "out.csv"
+    progress = ProgressTracker(output.with_suffix(".json"), output, resume=False, daily_search_limit=200)
+    results = await _search_with_retry(client, "query", 10, progress=progress)
+    assert results == []
+    assert progress.rate_limiter.count_in_window() == 1
+
+
 def test_daily_search_limiter_prunes_old_timestamps():
     now = datetime.now(timezone.utc)
     old = (now - timedelta(hours=25)).isoformat()

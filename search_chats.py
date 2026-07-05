@@ -279,7 +279,7 @@ class ProgressTracker:
         self.save(force=True)
 
 
-async def _search_with_retry(client, query: str, limit: int) -> list[Channel]:
+async def _search_with_retry(client, query: str, limit: int, progress=None) -> list[Channel]:
     """Run contacts.SearchRequest with one retry for network failures."""
 
     async def _request() -> object:
@@ -295,17 +295,26 @@ async def _search_with_retry(client, query: str, limit: int) -> list[Channel]:
             logging.warning("Network error on retry for search '%s': %s", query, e)
         return None
 
+    if progress is not None:
+        await progress.before_search_request()
+
     found: object | None = None
     try:
         found = await _request()
+        if progress is not None:
+            progress.record_search_request()
     except FloodWaitError as e:
         logging.warning("FloodWait on search '%s': sleeping %s seconds", query, e.seconds)
         await asyncio.sleep(e.seconds)
         found = await _retry()
+        if found is not None and progress is not None:
+            progress.record_search_request()
     except (ConnectionError, OSError, asyncio.TimeoutError) as e:
         logging.warning("Network error on search '%s': %s; retrying once", query, e)
         await asyncio.sleep(1)
         found = await _retry()
+        if found is not None and progress is not None:
+            progress.record_search_request()
 
     return found.chats if found is not None else []
 
