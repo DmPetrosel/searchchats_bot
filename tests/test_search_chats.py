@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import json
 import os
 import tempfile
 from argparse import Namespace
@@ -552,6 +553,8 @@ async def test_search_with_retry_records_successful_request(tmp_path):
     results = await _search_with_retry(client, "query", 10, progress=progress)
     assert results == []
     assert progress.rate_limiter.count_in_window() == 1
+    saved = json.loads(progress.path.read_text(encoding="utf-8"))
+    assert len(saved["search_timestamps"]) == 1
 
 
 def test_daily_search_limiter_prunes_old_timestamps():
@@ -573,6 +576,14 @@ def test_daily_search_limiter_records_and_counts():
 
 def test_daily_search_limiter_zero_limit_disables():
     limiter = DailySearchLimiter([], 0)
+    assert limiter.count_in_window() == 0
+    limiter.record_request()
+    assert limiter.count_in_window() == 1
+    assert limiter._seconds_until_slot() == 0.0
+
+
+def test_daily_search_limiter_negative_limit_disables():
+    limiter = DailySearchLimiter([], -5)
     assert limiter.count_in_window() == 0
     limiter.record_request()
     assert limiter.count_in_window() == 1

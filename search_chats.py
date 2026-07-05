@@ -117,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--daily-search-limit",
         type=int,
         default=200,
-        help="Maximum SearchRequest calls in any rolling 24-hour window (default: 200, 0 disables)",
+        help="Maximum SearchRequest calls in any rolling 24-hour window (default: 200, 0 or negative disables)",
     )
     return parser
 
@@ -192,7 +192,7 @@ class DailySearchLimiter:
         if self.limit <= 0 or not self._timestamps:
             return 0.0
         oldest = min(self._timestamps)
-        ready_at = self._ensure_utc(oldest) + timedelta(hours=self.WINDOW_HOURS)
+        ready_at = oldest + timedelta(hours=self.WINDOW_HOURS)
         return max(0.0, (ready_at - datetime.now(timezone.utc)).total_seconds())
 
     async def before_request(self) -> None:
