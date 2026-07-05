@@ -112,6 +112,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Resume from a previous run using the progress file",
     )
+    parser.add_argument(
+        "--daily-search-limit",
+        type=int,
+        default=200,
+        help="Maximum SearchRequest calls in any rolling 24-hour window (default: 200, 0 disables)",
+    )
     return parser
 
 

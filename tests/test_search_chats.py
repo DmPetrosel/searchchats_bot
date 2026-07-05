@@ -106,6 +106,16 @@ def test_build_parser_returns_argparse_parser():
     assert args.limit == 7
 
 
+def test_parse_args_accepts_daily_search_limit():
+    args = parse_args(["--daily-search-limit", "50"])
+    assert args.daily_search_limit == 50
+
+
+def test_parse_args_daily_search_limit_defaults_to_200():
+    args = parse_args([])
+    assert args.daily_search_limit == 200
+
+
 class FakeChannel:
     def __init__(self, title, username, participants_count=None, about=None):
         self.title = title
