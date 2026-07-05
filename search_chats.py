@@ -343,7 +343,7 @@ async def search_chats(
 
         logging.info("[%d/%d] Searching for: %s", index + 1, total, query)
         try:
-            chats = await _search_with_retry(client, query, limit)
+            chats = await _search_with_retry(client, query, limit, progress=progress)
         except Exception:
             logging.exception("Search failed for query: %s", query)
             stats.errors += 1
@@ -434,7 +434,7 @@ async def main() -> int:
         logging.error("No queries found in %s", args.queries)
         return 1
 
-    progress = ProgressTracker(args.progress_file, args.output, args.resume)
+    progress = ProgressTracker(args.progress_file, args.output, args.resume, args.daily_search_limit)
     stats = SearchStats()
 
     def _save_progress(*_args) -> None:

@@ -221,8 +221,8 @@ class FakeFullChannel:
         self.full_chat = full_chat
 
 
-async def _run_search(client, queries, results, output, delay=0, metadata_delay=0):
-    progress = ProgressTracker(output.with_suffix(".json"), output, resume=False)
+async def _run_search(client, queries, results, output, delay=0, metadata_delay=0, daily_search_limit=200):
+    progress = ProgressTracker(output.with_suffix(".json"), output, resume=False, daily_search_limit=daily_search_limit)
     stats = SearchStats()
     await search_chats(
         client,
@@ -494,6 +494,7 @@ async def test_main_handles_missing_queries_file(tmp_path, monkeypatch, caplog):
             session=None,
             progress_file="progress.json",
             resume=False,
+            daily_search_limit=200,
         ),
     )
     monkeypatch.setattr("search_chats.load_config", lambda _=None: (1, "hash", "session"))
@@ -520,6 +521,7 @@ async def test_main_handles_empty_queries_file(tmp_path, monkeypatch, caplog):
             session=None,
             progress_file="progress.json",
             resume=False,
+            daily_search_limit=200,
         ),
     )
     monkeypatch.setattr("search_chats.load_config", lambda _=None: (1, "hash", "session"))
