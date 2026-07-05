@@ -3,7 +3,7 @@ import csv
 import os
 import tempfile
 from argparse import Namespace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -539,3 +539,38 @@ def test_progress_tracker_loads_search_timestamps(tmp_path):
     )
     progress = ProgressTracker(progress_file, tmp_path / "out.csv", resume=True, daily_search_limit=200)
     assert progress.rate_limiter.get_timestamps() == ["2026-07-05T10:00:00+00:00"]
+
+
+def test_daily_search_limiter_prunes_old_timestamps():
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(hours=25)).isoformat()
+    recent = (now - timedelta(hours=1)).isoformat()
+    limiter = DailySearchLimiter([old, recent], 200)
+    assert limiter.get_timestamps() == [recent]
+
+
+def test_daily_search_limiter_records_and_counts():
+    limiter = DailySearchLimiter([], 2)
+    assert limiter.count_in_window() == 0
+    limiter.record_request()
+    assert limiter.count_in_window() == 1
+    limiter.record_request()
+    assert limiter.count_in_window() == 2
+
+
+@pytest.mark.asyncio
+async def test_daily_search_limiter_sleeps_when_limit_reached(monkeypatch):
+    limiter = DailySearchLimiter([], 1)
+    limiter.record_request()  # window is now full
+
+    sleeps = []
+
+    async def fake_sleep(s):
+        sleeps.append(s)
+        # Simulate that the oldest request expired during the wait.
+        limiter._timestamps[0] = datetime.now(timezone.utc) - timedelta(hours=25)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    await limiter.before_request()
+    assert len(sleeps) == 1

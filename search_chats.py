@@ -155,8 +155,10 @@ class SearchStats:
 class DailySearchLimiter:
     """Enforces a rolling 24-hour limit on SearchRequest calls."""
 
+    WINDOW_HOURS = 24
+
     def __init__(self, timestamps: list[str], limit: int) -> None:
-        self.limit = limit
+        self.limit = max(0, limit)
         self._timestamps: list[datetime] = []
         for ts in timestamps:
             try:
@@ -165,20 +167,43 @@ class DailySearchLimiter:
                 logging.warning("Ignoring invalid timestamp in progress: %s", ts)
         self._prune()
 
+    def _cutoff(self) -> datetime:
+        return datetime.now(timezone.utc) - timedelta(hours=self.WINDOW_HOURS)
+
     def _prune(self) -> None:
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+        cutoff = self._cutoff()
         self._timestamps = [ts for ts in self._timestamps if ts >= cutoff]
+
+    def count_in_window(self) -> int:
+        self._prune()
+        return len(self._timestamps)
 
     def get_timestamps(self) -> list[str]:
         return [ts.isoformat() for ts in sorted(self._timestamps)]
 
-    def before_request(self) -> None:
-        # Task 3 fills this in
-        pass
+    def _seconds_until_slot(self) -> float:
+        if self.limit <= 0 or not self._timestamps:
+            return 0.0
+        oldest = min(self._timestamps)
+        ready_at = oldest + timedelta(hours=self.WINDOW_HOURS)
+        return max(0.0, (ready_at - datetime.now(timezone.utc)).total_seconds())
+
+    async def before_request(self) -> None:
+        if self.limit <= 0:
+            return
+        while self.count_in_window() >= self.limit:
+            sleep_seconds = self._seconds_until_slot()
+            logging.info(
+                "Daily search limit reached (%d/%d in 24h). Sleeping %.0f seconds...",
+                self.count_in_window(),
+                self.limit,
+                sleep_seconds,
+            )
+            await asyncio.sleep(sleep_seconds)
 
     def record_request(self) -> None:
-        # Task 3 fills this in
-        pass
+        self._timestamps.append(datetime.now(timezone.utc))
+        self._prune()
 
 
 class ProgressTracker:
