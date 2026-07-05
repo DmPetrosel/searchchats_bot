@@ -64,6 +64,7 @@ python search_chats.py
 | `--output` | `output.csv` | Путь к выходному CSV |
 | `--delay` | `2.0` | Задержка между поисковыми запросами (сек) |
 | `--limit` | `50` | Максимум результатов на один поисковый запрос (Telegram-лимит ~50) |
+| `--daily-search-limit` | `200` | Максимум поисковых запросов к Telegram API за скользящие 24 часа (`0` — без ограничения) |
 | `--metadata-delay` | `0.5` | Задержка между запросами полных метаданных чата (сек) |
 | `--session` | из `.env` | Имя Telethon-сессии |
 | `--progress-file` | `progress.json` | Файл для сохранения прогресса |
@@ -83,6 +84,9 @@ python search_chats.py --resume
 
 # Другая сессия
 python search_chats.py --session another_session
+
+# Ограничить поисковые запросы (например, 100 в сутки)
+python search_chats.py --daily-search-limit 100
 ```
 
 ## Продолжение после остановки
