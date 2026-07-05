@@ -571,6 +571,46 @@ def test_daily_search_limiter_records_and_counts():
     assert limiter.count_in_window() == 2
 
 
+def test_daily_search_limiter_zero_limit_disables():
+    limiter = DailySearchLimiter([], 0)
+    assert limiter.count_in_window() == 0
+    limiter.record_request()
+    assert limiter.count_in_window() == 1
+    assert limiter._seconds_until_slot() == 0.0
+
+
+@pytest.mark.asyncio
+async def test_daily_search_limiter_zero_limit_before_request_does_not_block(monkeypatch):
+    limiter = DailySearchLimiter([], 0)
+    limiter.record_request()
+
+    sleeps = []
+
+    async def fake_sleep(s):
+        sleeps.append(s)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    await limiter.before_request()
+    assert len(sleeps) == 0
+
+
+@pytest.mark.asyncio
+async def test_search_with_retry_does_not_record_failed_request(tmp_path, monkeypatch):
+    client = FakeClient([ConnectionError("boom"), ConnectionError("boom again")])
+
+    async def fake_sleep(_s):
+        pass
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    output = tmp_path / "out.csv"
+    progress = ProgressTracker(output.with_suffix(".json"), output, resume=False, daily_search_limit=200)
+    results = await _search_with_retry(client, "query", 10, progress=progress)
+    assert results == []
+    assert progress.rate_limiter.count_in_window() == 0
+
+
 @pytest.mark.asyncio
 async def test_daily_search_limiter_sleeps_when_limit_reached(monkeypatch):
     limiter = DailySearchLimiter([], 1)

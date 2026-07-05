@@ -165,6 +165,7 @@ class DailySearchLimiter:
                 self._timestamps.append(datetime.fromisoformat(ts))
             except ValueError:
                 logging.warning("Ignoring invalid timestamp in progress: %s", ts)
+        self._timestamps = sorted(self._ensure_utc(ts) for ts in self._timestamps)
         self._prune()
 
     def _cutoff(self) -> datetime:
@@ -181,11 +182,17 @@ class DailySearchLimiter:
     def get_timestamps(self) -> list[str]:
         return [ts.isoformat() for ts in sorted(self._timestamps)]
 
+    @staticmethod
+    def _ensure_utc(ts: datetime) -> datetime:
+        if ts.tzinfo is None:
+            return ts.replace(tzinfo=timezone.utc)
+        return ts.astimezone(timezone.utc)
+
     def _seconds_until_slot(self) -> float:
         if self.limit <= 0 or not self._timestamps:
             return 0.0
         oldest = min(self._timestamps)
-        ready_at = oldest + timedelta(hours=self.WINDOW_HOURS)
+        ready_at = self._ensure_utc(oldest) + timedelta(hours=self.WINDOW_HOURS)
         return max(0.0, (ready_at - datetime.now(timezone.utc)).total_seconds())
 
     async def before_request(self) -> None:
@@ -279,13 +286,14 @@ class ProgressTracker:
         self.save(force=True)
 
 
-async def _search_with_retry(client, query: str, limit: int, progress=None) -> list[Channel]:
+async def _search_with_retry(client, query: str, limit: int, progress: ProgressTracker | None = None) -> list[Channel]:
     """Run contacts.SearchRequest with one retry for network failures."""
 
     async def _request() -> object:
         return await client(SearchRequest(q=query, limit=limit))
 
-    async def _retry() -> object | None:
+    async def _retry_after(seconds: float) -> object | None:
+        await asyncio.sleep(seconds)
         try:
             return await _request()
         except FloodWaitError as e:
@@ -301,20 +309,15 @@ async def _search_with_retry(client, query: str, limit: int, progress=None) -> l
     found: object | None = None
     try:
         found = await _request()
-        if progress is not None:
-            progress.record_search_request()
     except FloodWaitError as e:
         logging.warning("FloodWait on search '%s': sleeping %s seconds", query, e.seconds)
-        await asyncio.sleep(e.seconds)
-        found = await _retry()
-        if found is not None and progress is not None:
-            progress.record_search_request()
+        found = await _retry_after(e.seconds)
     except (ConnectionError, OSError, asyncio.TimeoutError) as e:
         logging.warning("Network error on search '%s': %s; retrying once", query, e)
-        await asyncio.sleep(1)
-        found = await _retry()
-        if found is not None and progress is not None:
-            progress.record_search_request()
+        found = await _retry_after(1)
+
+    if found is not None and progress is not None:
+        progress.record_search_request()
 
     return found.chats if found is not None else []
 
