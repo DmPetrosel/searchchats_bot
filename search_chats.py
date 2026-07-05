@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Sequence
 
@@ -151,15 +152,51 @@ class SearchStats:
         )
 
 
+class DailySearchLimiter:
+    """Enforces a rolling 24-hour limit on SearchRequest calls."""
+
+    def __init__(self, timestamps: list[str], limit: int) -> None:
+        self.limit = limit
+        self._timestamps: list[datetime] = []
+        for ts in timestamps:
+            try:
+                self._timestamps.append(datetime.fromisoformat(ts))
+            except ValueError:
+                logging.warning("Ignoring invalid timestamp in progress: %s", ts)
+        self._prune()
+
+    def _prune(self) -> None:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+        self._timestamps = [ts for ts in self._timestamps if ts >= cutoff]
+
+    def get_timestamps(self) -> list[str]:
+        return [ts.isoformat() for ts in sorted(self._timestamps)]
+
+    def before_request(self) -> None:
+        # Task 3 fills this in
+        pass
+
+    def record_request(self) -> None:
+        # Task 3 fills this in
+        pass
+
+
 class ProgressTracker:
     """Tracks processed query indices and seen chat links so a run can resume."""
 
-    def __init__(self, path: str | Path, output_path: str | Path, resume: bool) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        output_path: str | Path,
+        resume: bool,
+        daily_search_limit: int = 200,
+    ) -> None:
         self.path = Path(path)
         self.output_path = Path(output_path)
         self.done_indices: set[int] = set()
         self.seen_links: set[str] = set()
         self.dirty = False
+        self.rate_limiter = DailySearchLimiter([], daily_search_limit)
         if resume and self.path.exists():
             self._load()
 
@@ -168,10 +205,13 @@ class ProgressTracker:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             self.done_indices = set(data.get("done_indices", []))
             self.seen_links = set(data.get("seen_links", []))
+            timestamps = data.get("search_timestamps", [])
+            self.rate_limiter = DailySearchLimiter(timestamps, self.rate_limiter.limit)
             logging.info(
-                "Loaded progress: %d queries done, %d unique links seen",
+                "Loaded progress: %d queries done, %d unique links seen, %d search timestamps",
                 len(self.done_indices),
                 len(self.seen_links),
+                len(self.rate_limiter.get_timestamps()),
             )
         except (json.JSONDecodeError, OSError) as e:
             logging.warning("Could not load progress file %s: %s", self.path, e)
@@ -183,6 +223,7 @@ class ProgressTracker:
         data = {
             "done_indices": sorted(self.done_indices),
             "seen_links": sorted(self.seen_links),
+            "search_timestamps": self.rate_limiter.get_timestamps(),
         }
         self.path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         self.dirty = False
@@ -200,6 +241,14 @@ class ProgressTracker:
     def add_link(self, link: str) -> None:
         self.seen_links.add(link)
         self.dirty = True
+
+    async def before_search_request(self) -> None:
+        await self.rate_limiter.before_request()
+
+    def record_search_request(self) -> None:
+        self.rate_limiter.record_request()
+        self.dirty = True
+        self.save()
 
     def close(self) -> None:
         self.save(force=True)

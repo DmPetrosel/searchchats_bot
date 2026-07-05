@@ -12,6 +12,7 @@ from telethon.tl.types import Channel, Chat, ChatPhotoEmpty, User
 
 from search_chats import (
     ChatInfo,
+    DailySearchLimiter,
     ProgressTracker,
     SearchStats,
     _search_with_retry,
@@ -528,3 +529,13 @@ async def test_main_handles_empty_queries_file(tmp_path, monkeypatch, caplog):
         exit_code = await main()
     assert exit_code == 1
     assert "No queries found" in caplog.text
+
+
+def test_progress_tracker_loads_search_timestamps(tmp_path):
+    progress_file = tmp_path / "progress.json"
+    progress_file.write_text(
+        '{"done_indices": [], "seen_links": [], "search_timestamps": ["2026-07-05T10:00:00+00:00"]}',
+        encoding="utf-8",
+    )
+    progress = ProgressTracker(progress_file, tmp_path / "out.csv", resume=True, daily_search_limit=200)
+    assert progress.rate_limiter.get_timestamps() == ["2026-07-05T10:00:00+00:00"]
