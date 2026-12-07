@@ -8,3 +8,5 @@ output.csv
 .venv/
 *.txt
 *.csv
+*.bash
+progress.json
