@@ -1,0 +1,14 @@
+[Unit]
+Description=SearchChats Bot
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/searchchats_bot
+ExecStart=/root/searchchats_bot/.venv/bin/python /root/searchchats_bot/search_chats.py --resume
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

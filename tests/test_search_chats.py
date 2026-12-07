@@ -2,6 +2,7 @@ import asyncio
 import csv
 import json
 import os
+import sqlite3
 import tempfile
 from argparse import Namespace
 from datetime import datetime, timedelta, timezone
@@ -16,7 +17,11 @@ from search_chats import (
     DailySearchLimiter,
     ProgressTracker,
     SearchStats,
+    _messages_per_day,
     _search_with_retry,
+    _session_file_path,
+    _start_client,
+    _unlock_session_db,
     build_parser,
     extract_chat_info,
     load_config,
@@ -118,12 +123,47 @@ def test_parse_args_daily_search_limit_defaults_to_200():
     assert args.daily_search_limit == 200
 
 
+def test_parse_args_min_participants_defaults_to_500():
+    args = parse_args([])
+    assert args.min_participants == 500
+
+
+def test_parse_args_accepts_min_participants():
+    args = parse_args(["--min-participants", "1000"])
+    assert args.min_participants == 1000
+
+
+def test_parse_args_min_messages_per_day_defaults_to_25():
+    args = parse_args([])
+    assert args.min_messages_per_day == 25
+
+
+def test_parse_args_accepts_min_messages_per_day():
+    args = parse_args(["--min-messages-per-day", "50"])
+    assert args.min_messages_per_day == 50
+
+
+def test_parse_args_history_delay_defaults_to_2():
+    args = parse_args([])
+    assert args.history_delay == 2.0
+
+
+def test_parse_args_accepts_history_delay():
+    args = parse_args(["--history-delay", "3.5"])
+    assert args.history_delay == 3.5
+
+
 class FakeChannel:
     def __init__(self, title, username, participants_count=None, about=None):
         self.title = title
         self.username = username
         self.participants_count = participants_count
         self.about = about
+
+
+class FakeMessage:
+    def __init__(self, date):
+        self.date = date
 
 
 def test_extract_chat_info_returns_link_and_metadata():
@@ -196,13 +236,20 @@ def make_channel(title, username, participants_count=None, megagroup=True, broad
 
 
 class FakeClient:
-    def __init__(self, results):
+    def __init__(self, results, history=None):
         self._results = results
+        self._history = history or []
         self.calls = []
 
     async def __call__(self, request):
         self.calls.append(request)
         result = self._results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def get_messages(self, channel, limit):
+        result = self._history.pop(0)
         if isinstance(result, Exception):
             raise result
         return result
@@ -222,7 +269,18 @@ class FakeFullChannel:
         self.full_chat = full_chat
 
 
-async def _run_search(client, queries, results, output, delay=0, metadata_delay=0, daily_search_limit=200):
+async def _run_search(
+    client,
+    queries,
+    results,
+    output,
+    delay=0,
+    metadata_delay=0,
+    daily_search_limit=200,
+    min_participants=0,
+    min_messages_per_day=0,
+    history_delay=0,
+):
     progress = ProgressTracker(output.with_suffix(".json"), output, resume=False, daily_search_limit=daily_search_limit)
     stats = SearchStats()
     await search_chats(
@@ -234,6 +292,9 @@ async def _run_search(client, queries, results, output, delay=0, metadata_delay=
         output_path=output,
         progress=progress,
         stats=stats,
+        min_participants=min_participants,
+        min_messages_per_day=min_messages_per_day,
+        history_delay=history_delay,
     )
     rows = []
     if output.exists():
@@ -255,6 +316,97 @@ async def test_search_chats_deduplicates_by_link(tmp_path):
     assert rows[1][2] == "99"
     assert rows[1][3] == "Full desc"
     assert stats.chats_found == 1
+
+
+@pytest.mark.asyncio
+async def test_search_chats_filters_by_min_participants(tmp_path):
+    small = make_channel("Small Chat", "small", 10)
+    big = make_channel("Big Chat", "big", 1000)
+    found = FakeFound([small, big])
+    full_small = FakeFullChannel(FakeChannel("ignored", "ignored", 10, "S"))
+    full_big = FakeFullChannel(FakeChannel("ignored", "ignored", 1000, "B"))
+    client = FakeClient([found, full_small, full_big])
+    output = tmp_path / "out.csv"
+    rows, stats = await _run_search(client, ["query"], client._results, output, min_participants=500)
+    assert len(rows) == 2  # header + 1 kept chat
+    assert rows[1][1] == "https://t.me/big"
+    assert stats.chats_found == 1
+    assert stats.skipped == 1
+
+
+@pytest.mark.asyncio
+async def test_messages_per_day_counts_recent_messages():
+    now = datetime.now(timezone.utc)
+    messages = [FakeMessage(now - timedelta(hours=1)) for _ in range(200)]
+    client = FakeClient([], [messages])
+    per_day = await _messages_per_day(client, None, 25)
+    assert per_day >= 25
+
+
+@pytest.mark.asyncio
+async def test_messages_per_day_ignores_messages_older_than_a_week():
+    now = datetime.now(timezone.utc)
+    messages = [FakeMessage(now - timedelta(days=8)) for _ in range(200)]
+    client = FakeClient([], [messages])
+    per_day = await _messages_per_day(client, None, 25)
+    assert per_day == 0
+
+
+@pytest.mark.asyncio
+async def test_messages_per_day_retries_on_flood_wait(monkeypatch):
+    flood = FloodWaitError(request=None, capture=0)
+    now = datetime.now(timezone.utc)
+    messages = [FakeMessage(now - timedelta(hours=1)) for _ in range(200)]
+    client = FakeClient([], [flood, messages])
+
+    sleeps = []
+
+    async def fake_sleep(s):
+        sleeps.append(s)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    per_day = await _messages_per_day(client, None, 25)
+    assert per_day >= 25
+    assert len(sleeps) == 1
+
+
+@pytest.mark.asyncio
+async def test_messages_per_day_returns_none_on_unrecoverable_error():
+    client = FakeClient([], [ConnectionError("boom")])
+    per_day = await _messages_per_day(client, None, 25)
+    assert per_day is None
+
+
+@pytest.mark.asyncio
+async def test_search_chats_filters_by_min_messages_per_day(tmp_path):
+    active = make_channel("Active Chat", "active", 1000)
+    quiet = make_channel("Quiet Chat", "quiet", 1000)
+    found = FakeFound([active, quiet])
+    full_active = FakeFullChannel(FakeChannel("ignored", "ignored", 1000, "A"))
+    full_quiet = FakeFullChannel(FakeChannel("ignored", "ignored", 1000, "Q"))
+
+    now = datetime.now(timezone.utc)
+    recent_messages = [FakeMessage(now - timedelta(hours=1)) for _ in range(200)]
+    old_messages = [FakeMessage(now - timedelta(days=8)) for _ in range(200)]
+
+    client = FakeClient(
+        [found, full_active, full_quiet],
+        history=[recent_messages, old_messages],
+    )
+    output = tmp_path / "out.csv"
+    rows, stats = await _run_search(
+        client,
+        ["query"],
+        client._results,
+        output,
+        min_participants=0,
+        min_messages_per_day=25,
+    )
+    assert len(rows) == 2  # header + 1 active chat
+    assert rows[1][1] == "https://t.me/active"
+    assert stats.chats_found == 1
+    assert stats.skipped == 1
 
 
 @pytest.mark.asyncio
@@ -534,14 +686,64 @@ async def test_main_handles_empty_queries_file(tmp_path, monkeypatch, caplog):
     assert "No queries found" in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_main_handles_cancellation_cleanly(tmp_path, monkeypatch):
+    queries_file = tmp_path / "queries.txt"
+    queries_file.write_text("one\n")
+    monkeypatch.setattr(
+        "search_chats.parse_args",
+        lambda _=None: Namespace(
+            queries=str(queries_file),
+            output=str(tmp_path / "out.csv"),
+            delay=0,
+            limit=10,
+            metadata_delay=0,
+            session=None,
+            progress_file=str(tmp_path / "progress.json"),
+            resume=False,
+            daily_search_limit=200,
+            min_participants=500,
+            min_messages_per_day=25,
+            history_delay=2.0,
+        ),
+    )
+    monkeypatch.setattr("search_chats.load_config", lambda _=None: (1, "hash", "session"))
+    monkeypatch.setattr("search_chats._unlock_session_db", lambda s: None)
+
+    class FakeClient:
+        def __init__(self):
+            self.disconnected = False
+
+        async def disconnect(self):
+            self.disconnected = True
+
+    client = FakeClient()
+
+    async def fake_start(session, api_id, api_hash, max_attempts=5, retry_delay=5.0):
+        return client
+
+    async def fake_search(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr("search_chats._start_client", fake_start)
+    monkeypatch.setattr("search_chats.search_chats", fake_search)
+
+    exit_code = await main()
+
+    assert exit_code == 0
+    assert client.disconnected is True
+    assert (tmp_path / "progress.json").exists()
+
+
 def test_progress_tracker_loads_search_timestamps(tmp_path):
+    recent = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
     progress_file = tmp_path / "progress.json"
     progress_file.write_text(
-        '{"done_indices": [], "seen_links": [], "search_timestamps": ["2026-07-05T10:00:00+00:00"]}',
+        json.dumps({"done_indices": [], "seen_links": [], "search_timestamps": [recent]}),
         encoding="utf-8",
     )
     progress = ProgressTracker(progress_file, tmp_path / "out.csv", resume=True, daily_search_limit=200)
-    assert progress.rate_limiter.get_timestamps() == ["2026-07-05T10:00:00+00:00"]
+    assert progress.rate_limiter.get_timestamps() == [recent]
 
 
 @pytest.mark.asyncio
@@ -638,3 +840,116 @@ async def test_daily_search_limiter_sleeps_when_limit_reached(monkeypatch):
 
     await limiter.before_request()
     assert len(sleeps) == 1
+
+
+@pytest.mark.asyncio
+async def test_start_client_retries_on_database_locked(monkeypatch):
+    class LockingClient:
+        start_calls = 0
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def start(self):
+            LockingClient.start_calls += 1
+            if LockingClient.start_calls == 1:
+                raise sqlite3.OperationalError("database is locked")
+
+        async def disconnect(self):
+            pass
+
+    monkeypatch.setattr("search_chats.TelegramClient", LockingClient)
+    monkeypatch.setattr("search_chats.asyncio.sleep", _fake_sleep_noop)
+
+    client = await _start_client("session", 1, "hash", max_attempts=3, retry_delay=0)
+
+    assert isinstance(client, LockingClient)
+    assert LockingClient.start_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_start_client_raises_after_max_attempts(monkeypatch):
+    class AlwaysLockedClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def start(self):
+            raise sqlite3.OperationalError("database is locked")
+
+        async def disconnect(self):
+            pass
+
+    monkeypatch.setattr("search_chats.TelegramClient", AlwaysLockedClient)
+    monkeypatch.setattr("search_chats.asyncio.sleep", _fake_sleep_noop)
+
+    with pytest.raises(sqlite3.OperationalError):
+        await _start_client("session", 1, "hash", max_attempts=2, retry_delay=0)
+
+
+@pytest.mark.asyncio
+async def test_start_client_does_not_retry_other_errors(monkeypatch):
+    class BoomClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def start(self):
+            raise ValueError("unrelated failure")
+
+        async def disconnect(self):
+            pass
+
+    monkeypatch.setattr("search_chats.TelegramClient", BoomClient)
+    monkeypatch.setattr("search_chats.asyncio.sleep", _fake_sleep_noop)
+
+    with pytest.raises(ValueError):
+        await _start_client("session", 1, "hash", max_attempts=3, retry_delay=0)
+
+
+async def _fake_sleep_noop(_s):
+    return None
+
+
+def test_session_file_path_appends_extension():
+    assert _session_file_path("foo") == Path("foo.session")
+    assert _session_file_path("foo.session") == Path("foo.session")
+
+
+def test_unlock_session_db_kills_previous_search_chats_instance(tmp_path, monkeypatch):
+    session_file = tmp_path / "foo.session"
+    session_file.write_text("x")
+
+    killed = []
+    monkeypatch.setattr("search_chats._session_file_path", lambda s: session_file)
+    monkeypatch.setattr("search_chats._pids_locking_file", lambda p: [12345, os.getpid()])
+    monkeypatch.setattr("search_chats._is_search_chats_process", lambda pid: True)
+    monkeypatch.setattr("search_chats._terminate_process", lambda pid: killed.append(pid))
+
+    _unlock_session_db("foo")
+
+    assert killed == [12345]
+
+
+def test_unlock_session_db_skips_non_search_chats_process(tmp_path, monkeypatch):
+    session_file = tmp_path / "foo.session"
+    session_file.write_text("x")
+
+    killed = []
+    monkeypatch.setattr("search_chats._session_file_path", lambda s: session_file)
+    monkeypatch.setattr("search_chats._pids_locking_file", lambda p: [9999])
+    monkeypatch.setattr("search_chats._is_search_chats_process", lambda pid: False)
+    monkeypatch.setattr("search_chats._terminate_process", lambda pid: killed.append(pid))
+
+    _unlock_session_db("foo")
+
+    assert killed == []
+
+
+def test_unlock_session_db_noop_when_file_missing(tmp_path, monkeypatch):
+    missing = tmp_path / "nope.session"
+    calls = []
+    monkeypatch.setattr("search_chats._session_file_path", lambda s: missing)
+    monkeypatch.setattr("search_chats._pids_locking_file", lambda p: calls.append(p) or [])
+
+    _unlock_session_db("foo")
+
+    assert calls == []

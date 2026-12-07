@@ -4,7 +4,11 @@ import csv
 import json
 import logging
 import os
+import re
 import signal
+import sqlite3
+import subprocess
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -93,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Search Telegram for public house chats")
     parser.add_argument("--queries", default="queries.txt", help="Path to queries file")
     parser.add_argument("--output", default="output.csv", help="Output CSV path")
-    parser.add_argument("--delay", type=float, default=2.0, help="Delay between requests in seconds")
+    parser.add_argument("--delay", type=float, default=15.0, help="Delay between requests in seconds")
     parser.add_argument(
         "--limit",
         type=int,
@@ -103,7 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--metadata-delay",
         type=float,
-        default=0.5,
+        default=1.0,
         help="Delay between full-channel metadata requests in seconds",
     )
     parser.add_argument("--session", default=None, help="Telethon session name override")
@@ -118,6 +122,25 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=200,
         help="Maximum SearchRequest calls in any rolling 24-hour window (default: 200, 0 or negative disables)",
+    )
+    parser.add_argument(
+        "--min-participants",
+        type=int,
+        default=500,
+        help="Minimum participants a chat must have to be kept (default: 500)",
+    )
+    parser.add_argument(
+        "--min-messages-per-day",
+        type=int,
+        default=25,
+        help="Minimum average messages/day over the last week a chat must have to be kept "
+        "(default: 25, 0 or negative disables the check)",
+    )
+    parser.add_argument(
+        "--history-delay",
+        type=float,
+        default=2.0,
+        help="Delay between message-history requests in seconds (default: 2.0)",
     )
     return parser
 
@@ -322,6 +345,44 @@ async def _search_with_retry(client, query: str, limit: int, progress: ProgressT
     return found.chats if found is not None else []
 
 
+async def _messages_per_day(client, channel, min_per_day: int) -> float | None:
+    """Return average messages/day over the last 7 days, or None if unavailable.
+
+    Fetches the newest ``min_per_day * 7`` messages; if that many messages all
+    fall inside the trailing 7-day window the chat meets the per-day threshold,
+    otherwise it does not. This avoids pulling a full week from active chats.
+    """
+    days = 7
+    needed = min_per_day * days
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+
+    async def _fetch() -> object:
+        return await client.get_messages(channel, limit=needed)
+
+    try:
+        messages = await _fetch()
+    except FloodWaitError as e:
+        logging.warning(
+            "FloodWait on history for '%s': sleeping %s seconds",
+            getattr(channel, "title", "?"),
+            e.seconds,
+        )
+        await asyncio.sleep(e.seconds)
+        try:
+            messages = await _fetch()
+        except (FloodWaitError, RPCError, ConnectionError, OSError, asyncio.TimeoutError) as e:
+            logging.warning("Could not fetch history for '%s': %s", getattr(channel, "title", "?"), e)
+            return None
+    except (RPCError, ConnectionError, OSError, asyncio.TimeoutError) as e:
+        logging.warning("Could not fetch history for '%s': %s", getattr(channel, "title", "?"), e)
+        return None
+
+    if not messages:
+        return 0.0
+    in_window = sum(1 for m in messages if getattr(m, "date", None) and m.date >= cutoff)
+    return in_window / days
+
+
 async def search_chats(
     client,
     queries: list[str],
@@ -331,6 +392,9 @@ async def search_chats(
     output_path: str | Path,
     progress: ProgressTracker,
     stats: SearchStats,
+    min_participants: int = 500,
+    min_messages_per_day: int = 25,
+    history_delay: float = 2.0,
 ) -> None:
     """Search Telegram for public channels/supergroups matching the given queries.
 
@@ -390,6 +454,18 @@ async def search_chats(
                 if info is None:
                     stats.skipped += 1
                     continue
+                if info.participants < min_participants:
+                    stats.skipped += 1
+                    continue
+
+                if min_messages_per_day > 0:
+                    messages_per_day = await _messages_per_day(client, chat, min_messages_per_day)
+                    if history_delay > 0:
+                        await asyncio.sleep(history_delay)
+                    if messages_per_day is None or messages_per_day < min_messages_per_day:
+                        stats.skipped += 1
+                        continue
+
                 if progress.is_link_seen(info.link):
                     continue
                 progress.add_link(info.link)
@@ -421,6 +497,132 @@ async def search_chats(
             await asyncio.sleep(delay)
 
 
+def _session_file_path(session: str) -> Path:
+    """Resolve a Telethon session name to its on-disk SQLite file."""
+    if session.endswith(".session"):
+        return Path(session)
+    return Path(session + ".session")
+
+
+def _pids_locking_file(path: Path) -> list[int]:
+    """Return PIDs of processes that have `path` open (Linux, via fuser)."""
+    try:
+        proc = subprocess.run(
+            ["fuser", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return []
+    return [int(m) for m in re.findall(r"\d+", proc.stdout)]
+
+
+def _is_search_chats_process(pid: int) -> bool:
+    """Whether the process `pid` is a running instance of this script."""
+    try:
+        cmdline = (
+            Path(f"/proc/{pid}/cmdline")
+            .read_bytes()
+            .replace(b"\0", b" ")
+            .decode("utf-8", errors="replace")
+        )
+    except OSError:
+        return False
+    return "search_chats.py" in cmdline
+
+
+def _process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _terminate_process(pid: int, grace: float = 5.0) -> None:
+    """SIGTERM `pid`, then SIGKILL if it does not exit within `grace` seconds."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + grace
+    while _process_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    if _process_alive(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _unlock_session_db(session: str) -> None:
+    """Kill leftover search_chats processes that hold the session DB lock.
+
+    Telethon stores the session in a SQLite file. If a previous instance is
+    still alive and holding a write lock on it, a new start fails with
+    ``database is locked``. Terminate those instances so the run can start.
+    """
+    path = _session_file_path(session)
+    if not path.exists():
+        return
+    for pid in _pids_locking_file(path):
+        if pid == os.getpid():
+            continue
+        if not _is_search_chats_process(pid):
+            logging.warning(
+                "Session file is held by a non-search_chats process (PID %d); leaving it alone",
+                pid,
+            )
+            continue
+        logging.warning(
+            "Killing previous search_chats instance (PID %d) holding the session lock",
+            pid,
+        )
+        _terminate_process(pid)
+
+
+async def _start_client(
+    session: str,
+    api_id: int,
+    api_hash: str,
+    max_attempts: int = 5,
+    retry_delay: float = 5.0,
+) -> TelegramClient:
+    """Connect a TelegramClient, retrying when the session DB is locked.
+
+    The Telethon session is a SQLite file. When another process (for example a
+    leftover or concurrently-running bot instance) holds a write lock on it,
+    connecting raises ``sqlite3.OperationalError: database is locked``. Retry a
+    few times so a transient lock does not abort the run.
+    """
+    for attempt in range(1, max_attempts + 1):
+        client = TelegramClient(session, api_id, api_hash)
+        try:
+            await client.start()
+            return client
+        except sqlite3.OperationalError as exc:
+            if "database is locked" not in str(exc):
+                raise
+            logging.warning(
+                "Session database is locked (attempt %d/%d): %s",
+                attempt,
+                max_attempts,
+                exc,
+            )
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            if attempt == max_attempts:
+                raise
+            await asyncio.sleep(retry_delay)
+    raise RuntimeError("unreachable")
+
+
 async def main() -> int:
     """CLI entrypoint. Returns an exit code."""
     args = parse_args()
@@ -440,32 +642,53 @@ async def main() -> int:
     progress = ProgressTracker(args.progress_file, args.output, args.resume, args.daily_search_limit)
     stats = SearchStats()
 
-    def _save_progress(*_args) -> None:
-        logging.info("Saving progress before exit...")
-        progress.save(force=True)
+    loop = asyncio.get_running_loop()
+    current_task = asyncio.current_task()
 
-    signal.signal(signal.SIGINT, _save_progress)
-    signal.signal(signal.SIGTERM, _save_progress)
+    def _request_stop() -> None:
+        logging.info("Stop signal received; cancelling the run...")
+        if current_task is not None:
+            current_task.cancel()
 
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, _request_stop)
+
+    _unlock_session_db(session)
+
+    client = None
     try:
-        async with TelegramClient(session, api_id, api_hash) as client:
-            await search_chats(
-                client,
-                queries,
-                args.delay,
-                args.limit,
-                args.metadata_delay,
-                args.output,
-                progress,
-                stats,
-            )
+        client = await _start_client(session, api_id, api_hash)
+        await search_chats(
+            client,
+            queries,
+            args.delay,
+            args.limit,
+            args.metadata_delay,
+            args.output,
+            progress,
+            stats,
+            args.min_participants,
+            args.min_messages_per_day,
+            args.history_delay,
+        )
     except SessionPasswordNeededError:
         logging.error(
             "Two-factor authentication is enabled for this account. "
             "Please run an interactive Telethon session first to enter your 2FA password."
         )
         return 1
+    except sqlite3.OperationalError as e:
+        logging.error("Cannot open the Telegram session: %s", e)
+        return 1
+    except asyncio.CancelledError:
+        logging.info("Run cancelled; saving progress before exit")
+        return 0
     finally:
+        if client is not None:
+            try:
+                await client.disconnect()
+            except asyncio.CancelledError:
+                pass
         progress.close()
 
     stats.log_summary()

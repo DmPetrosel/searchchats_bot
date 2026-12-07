@@ -65,6 +65,9 @@ python search_chats.py
 | `--delay` | `2.0` | Задержка между поисковыми запросами (сек) |
 | `--limit` | `50` | Максимум результатов на один поисковый запрос (Telegram-лимит ~50) |
 | `--daily-search-limit` | `200` | Максимум поисковых запросов к Telegram API за скользящие 24 часа (`0` — без ограничения) |
+| `--min-participants` | `500` | Минимальное количество участников, чтобы чат попал в результат |
+| `--min-messages-per-day` | `25` | Минимальное среднее число сообщений в день за последнюю неделю (`0` — без проверки) |
+| `--history-delay` | `2.0` | Задержка между запросами истории сообщений (сек) |
 | `--metadata-delay` | `0.5` | Задержка между запросами полных метаданных чата (сек) |
 | `--session` | из `.env` | Имя Telethon-сессии |
 | `--progress-file` | `progress.json` | Файл для сохранения прогресса |
@@ -87,6 +90,15 @@ python search_chats.py --session another_session
 
 # Ограничить поисковые запросы (например, 100 в сутки)
 python search_chats.py --daily-search-limit 100
+
+# Оставить только чаты с 1000+ участников
+python search_chats.py --min-participants 1000
+
+# Оставить только активные чаты (в среднем 25+ сообщений в день за неделю)
+python search_chats.py --min-messages-per-day 25
+
+# Отключить проверку активности (только фильтр по участникам)
+python search_chats.py --min-messages-per-day 0
 ```
 
 ## Продолжение после остановки
@@ -131,3 +143,4 @@ pytest tests/test_search_chats.py -v
 ## Лицензия
 
 MIT
+# searchchats_bot
