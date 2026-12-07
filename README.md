@@ -144,3 +144,4 @@ pytest tests/test_search_chats.py -v
 
 MIT
 # searchchats_bot
+# searchchats_bot
